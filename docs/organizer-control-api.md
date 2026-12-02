@@ -70,10 +70,11 @@ HTTP 前缀、字段和动作见 `docs/organizer-contract.md`。全部写入需�
 
 ## HTTP 实现与安全边界
 
-- `GET /status` 未登录仅返回 `authenticated/setup_required/csrf_token`，不泄露 runtime、计数、配置、bootstrap token；登录后增加真实 runtime/stats/download_state。
+- `GET /status` 未登录返回 `authenticated/setup_required/csrf_token/process_instance_id/restarting`，不泄露 runtime、计数、配置、bootstrap token；登录后增加真实 runtime/stats/download_state。`process_instance_id` 是每次创建管理应用时生成的非凭据随机标识，仅供区分重启前后的程序。
 - 写入 `application/json` + 会话 CSRF；DELETE 无 body 也接受，但仍需 CSRF。不再将浏览器 Origin 与后端内部协议/Host 比较，允许外网 HTTPS 反代登录；密码认证、CSRF、SameSite=Strict Cookie 和登录限速保持不变，未开放跨站 CORS。认证失败有每来源 5 分钟 10 次的进程内限速。
 - `POST /auth/setup` 新密码最少 12 字符；使用私有文件 token 后只存 PBKDF2-SHA256 hash，删除 bootstrap 文件。既有 `web_login_secret` 优先用于登录，凭据更新使其他旧会话失效。密码变更当前编辑会话保留。
 - `PUT /settings` 接受普通 patch 加可选顶级 revision，或 `{settings: patch, revision}`。所有全局设置变更保守标为 restart_required（控制层不谎称已热应用到 Application）；频道规则由 runtime 每次重读。
+- `POST /restart` 需认证、JSON 对象和 CSRF；受支持的在线启动模式返回 202 `{restarting: true, already_requested, process_instance_id}`，同一程序内重复请求幂等。响应仅表示已接受请求，不等于已经重启。主循环先停止任务并等待取消收尾、关闭客户端并保存进度，启动器再停止健康监控、释放会话锁，最后使用原解释器及启动参数原地 `execv`，不退出容器、不调用 Docker API。前端仅在 `/status` 的启动标识变化且不再 restarting 后确认新程序已启动；超时明确报告无法确认，不自动重发重启请求。离线管理或没有可重启运行端时返回 503。
 - 插件 CRUD 响应 `{plugin}`，列表 `{plugins}`；validate/preview 直接返回引擎合同对象。新增 `DELETE /plugins/<id>` 使用 JobStore 持久软删除，因为引擎合同无删除接口；保留版本文件审计，禁止删除被频道或可执行/可重试任务引用的插件，不允许复用软删除稳定 id。
 - 未保存脚本 preview 返回明确 400（引擎合同没有独立安全未保存代码执行接口）；已保存版本 preview 调用真实引擎隔离边界。引擎不可用返回 503，不生成假数据。
 - `GET /channels/<id>` 和 `GET /jobs/<id>` 作为详情补充；频道列表和写入响应携带 YAML revision。

@@ -206,6 +206,10 @@ def run_live(args):
         print('Telegram 启动失败（{}）；检查配置、会话占用或在本机终端重新登录。'.format(
             type(error).__name__), file=sys.stderr)
         return 2
+    # main() has saved progress, and the health monitor and session lock have
+    # both been released. Re-exec the original launcher without exiting PID 1.
+    if getattr(downloader.app, 'restart_requested', False):
+        downloader._restart_process()
     return 0
 
 

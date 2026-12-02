@@ -31,6 +31,9 @@ def create_app(service: ManagementService, *, cookie_secure=False):
     app.json.ensure_ascii = False
     app.extensions['organizer_service'] = service
     failures, failure_lock = {}, threading.Lock()
+    restart_lock = threading.Lock()
+    restart_state = {'requested': False}
+    process_instance_id = secrets.token_urlsafe(18)
 
     def authenticated():
         fingerprint = session.get('auth_fingerprint')
@@ -139,6 +142,7 @@ def create_app(service: ManagementService, *, cookie_secure=False):
     @app.route(PREFIX + '/status')
     def status():
         result = auth_payload()
+        result.update(process_instance_id=process_instance_id, restarting=restart_state['requested'])
         if result['authenticated']:
             result.update(service.status())
         return jsonify(result)
@@ -189,6 +193,26 @@ def create_app(service: ManagementService, *, cookie_secure=False):
         session['auth_fingerprint'] = service.auth.fingerprint()
         service.jobs.log('info', '保存项目设置；需重启字段: ' + ', '.join(result['restart_required']))
         return jsonify(result)
+
+    @app.route(PREFIX + '/restart', methods=['POST'])
+    def restart_program():
+        body()
+        runtime = service.runtime
+        runner = getattr(runtime, 'legacy_app', None) if runtime is not None else None
+        if runner is None or not hasattr(runner, 'restart_requested'):
+            return jsonify(error='当前运行模式不支持从网页重启程序。'), 503
+        with restart_lock:
+            if restart_state['requested']:
+                return jsonify(restarting=True, already_requested=True,
+                               process_instance_id=process_instance_id), 202
+            runner.restart_requested = True
+            restart_state['requested'] = True
+        try:
+            service.jobs.log('warning', '管理员请求通过网页重启程序并应用设置（不重启容器）')
+        except Exception:
+            pass
+        return jsonify(restarting=True, already_requested=False,
+                       process_instance_id=process_instance_id), 202
 
     @app.route(PREFIX + '/channels', methods=['GET', 'POST'])
     def channels():

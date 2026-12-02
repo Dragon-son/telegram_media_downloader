@@ -392,6 +392,9 @@ class Application:
         self.file_formats: dict = {}
         self.proxy: dict = {}
         self.restart_program = False
+        # One-shot in-process request from the authenticated management UI.
+        # Keep it separate from the persisted legacy restart_program setting.
+        self.restart_requested = False
         self.config: dict = {}
         self.app_data: dict = {}
         self.file_path_prefix: List[str] = ["chat_title", "media_datetime"]

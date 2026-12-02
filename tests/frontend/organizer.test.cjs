@@ -24,6 +24,9 @@ test('local assets, seven real routes, tokens and no HTML injection sinks', () =
   assert.match(script, /credentials: 'same-origin'/);
   assert.match(script, /X-CSRF-Token/);
   assert.match(script, /visibilitychange/);
+  assert.match(html, /重启程序并应用设置/);
+  assert.match(html, /只重启当前 Python 程序/);
+  assert.doesNotMatch(html, /Compose 配置启用了容器自动重启|手动重启隔离实例/);
   assert.match(css, /var\(--border\)/);
   assert.doesNotMatch(css, /#333\b/i);
   assert.match(css, /:focus-visible/);
@@ -120,21 +123,21 @@ function merge(target, patch) {
 function fixture({ authenticated = true, setup = false, hash = '#overview', offline = false } = {}) {
   const dom = new JSDOM(html, { url: `https://fixture.invalid/${hash}`, runScripts: 'outside-only', pretendToBeVisual: true });
   const win = dom.window;
-  const calls = [], polls = new Map(), errors = [];
+  const calls = [], polls = new Map(), errors = [], confirmMessages = [];
   let fakeTimer = 100000, hidden = false;
   const realSetTimeout = win.setTimeout.bind(win), realClearTimeout = win.clearTimeout.bind(win);
-  win.setTimeout = (fn, ms, ...args) => ms === 8000 ? (polls.set(++fakeTimer, fn), fakeTimer) : realSetTimeout(fn, ms, ...args);
+  win.setTimeout = (fn, ms, ...args) => ms === 8000 ? (polls.set(++fakeTimer, fn), fakeTimer) : ms === 1000 ? realSetTimeout(fn, 0, ...args) : realSetTimeout(fn, ms, ...args);
   win.clearTimeout = id => polls.has(id) ? polls.delete(id) : realClearTimeout(id);
   Object.defineProperty(win.document, 'hidden', { get: () => hidden });
   win.HTMLElement.prototype.scrollIntoView = function () {};
   win.HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
   win.HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
-  win.confirm = () => true;
+  win.confirm = message => { confirmMessages.push(String(message)); return true; };
   win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
   win.addEventListener('error', event => errors.push(event.error || event.message));
   const plugin = { id: 'emby', name: '测试规则', filename: 'emby.py', code: 'def parse(message, options):\n    return {}\n', version: 1, history: [{ version: 1 }] };
   const server = {
-    authenticated, setup, csrf: 'fixture-csrf', offline, downloadsState: 'continue',
+    authenticated, setup, csrf: 'fixture-csrf', offline, downloadsState: 'continue', processInstanceId: 'process-1', restarting: false, restartRequested: false, restartRequests: 0,
     channels: [{ id: 'channel-stable', chat_id: -100123456, title: '<img src=x onerror=alert(1)>来源', enabled: true, listen: true, organizer: '', authors: [], output_dir: '', download_filter: '', media_types: [] }],
     plugins: [plugin], jobs: [{ id: 'job-stable', title: '<script>bad()</script>任务', status: 'failed', kind: 'message', error: '磁盘不可写', progress: 25, step: 'organizing', updated_at: '2026-01-01T00:00:00Z' }],
     events: [{ time: '2026-01-01T00:00:00Z', level: 'INFO', message: '<img src=x onerror=alert(1)>事件' }],
@@ -150,10 +153,16 @@ function fixture({ authenticated = true, setup = false, hash = '#overview', offl
     const body = options.body ? JSON.parse(options.body) : null;
     const call = { endpoint, method, body, options, query: Object.fromEntries(address.searchParams) }; calls.push(call);
     if (server.overrides.has(`${method} ${endpoint}`)) return server.overrides.get(`${method} ${endpoint}`)(call);
-    let data;
-    if (endpoint === '/status') data = { authenticated: server.authenticated, setup_required: server.setup, csrf_token: server.csrf, runtime: runtime(), stats: {}, download_state: server.offline ? 'offline' : server.downloadsState };
+    let data, responseStatus = 200;
+    if (endpoint === '/status') data = { authenticated: server.authenticated, setup_required: server.setup, csrf_token: server.csrf, runtime: runtime(), stats: {}, download_state: server.offline ? 'offline' : server.downloadsState, process_instance_id: server.processInstanceId, restarting: server.restarting };
     else if (endpoint === '/auth/login' || endpoint === '/auth/setup') { server.authenticated = true; server.setup = false; data = { authenticated: true }; }
     else if (endpoint === '/auth/logout') { server.authenticated = false; data = { authenticated: false }; }
+    else if (endpoint === '/restart' && method === 'POST') {
+      const alreadyRequested = server.restartRequested;
+      server.restartRequested = true; server.restartRequests += 1; server.restarting = true;
+      data = { restarting: true, already_requested: alreadyRequested, process_instance_id: server.processInstanceId };
+      responseStatus = 202;
+    }
     else if (endpoint === '/channels' && method === 'GET') data = { channels: server.channels };
     else if (endpoint === '/channels' && method === 'POST') { const channel = { ...body, id: 'new-stable' }; server.channels.push(channel); data = { channel }; }
     else if (/^\/channels\/[^/]+\/backfill$/.test(endpoint)) { const job = { id: 'backfill-stable', status: 'queued', kind: 'backfill' }; server.jobs.unshift(job); data = { job }; }
@@ -205,7 +214,7 @@ function fixture({ authenticated = true, setup = false, hash = '#overview', offl
       data = { ...settingsBody(), ...(method === 'PUT' ? { restart_required: ['max_download_task'] } : {}) };
     }
     else throw new Error(`unhandled fixture ${method} ${endpoint}`);
-    return new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return new Response(JSON.stringify(data), { status: responseStatus, headers: { 'Content-Type': 'application/json' } });
   };
   win.eval(script);
   const byId = id => win.document.getElementById(id);
@@ -214,7 +223,7 @@ function fixture({ authenticated = true, setup = false, hash = '#overview', offl
   const route = async name => { win.location.hash = name; await waitFor(() => byId(`page-${name}`).hidden === false); await tick(); };
   const poll = async () => { const entry = [...polls.entries()][0]; assert.ok(entry, 'poll scheduled'); polls.delete(entry[0]); await entry[1](); await tick(); };
   const visibility = value => { hidden = value; win.document.dispatchEvent(new win.Event('visibilitychange')); };
-  return { dom, win, server, calls, polls, errors, byId, input, submit, route, poll, visibility };
+  return { dom, win, server, calls, polls, errors, confirmMessages, byId, input, submit, route, poll, visibility };
 }
 async function tick() { await new Promise(resolve => setTimeout(resolve, 15)); }
 async function waitFor(predicate) {
@@ -668,6 +677,169 @@ domTest('changing the admin password explains session invalidation and rereads a
     f.input('auth-password', 'fixture-new-admin-password'); f.submit('auth-form');
     await waitFor(() => !f.byId('app').hidden && f.byId('settings-dirty-label').textContent === '没有未保存的修改');
     assert.ok(f.calls.filter(call => call.endpoint === '/settings' && call.method === 'GET').length >= 3);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('program restart blocks unsaved settings and tells the user to save first', async () => {
+  const f = fixture({ hash: '#settings' });
+  try {
+    await waitFor(() => !f.byId('settings-form').hidden);
+    const advanced = JSON.parse(f.byId('settings-json').value); advanced.save_path = '/fixture/unsaved';
+    f.input('settings-json', JSON.stringify(advanced));
+    assert.match(f.byId('settings-dirty-label').textContent, /未保存/);
+    f.byId('settings-restart-instance').click(); await tick();
+    assert.match(f.byId('settings-restart-instance-status').textContent, /先保存设置/);
+    assert.equal(f.confirmMessages.length, 0);
+    assert.equal(f.server.restartRequests, 0);
+    assert.equal(f.calls.some(call => call.endpoint === '/restart'), false);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('program restart confirmation cancel does not send a request', async () => {
+  const f = fixture({ hash: '#settings' });
+  try {
+    await waitFor(() => !f.byId('settings-form').hidden);
+    f.win.confirm = message => { f.confirmMessages.push(String(message)); return false; };
+    f.byId('settings-restart-instance').click(); await tick();
+    assert.equal(f.confirmMessages.length, 1);
+    assert.match(f.confirmMessages[0], /Python 程序/);
+    assert.doesNotMatch(f.confirmMessages[0], /容器|Compose/);
+    assert.equal(f.calls.some(call => call.endpoint === '/restart'), false);
+    assert.equal(f.byId('settings-restart-instance-status').hidden, true);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('program restart waits for a changed process ID and restarting=false, not old 200 status', async () => {
+  const f = fixture({ hash: '#settings' });
+  let releaseSecondStatus;
+  try {
+    await waitFor(() => !f.byId('settings-form').hidden);
+    let polls = 0;
+    f.server.overrides.set('GET /status', async () => {
+      polls += 1;
+      if (polls === 2) await new Promise(resolve => { releaseSecondStatus = resolve; });
+      const processInstanceId = polls <= 2 ? 'process-1' : 'process-2';
+      const restarting = polls === 3;
+      f.server.processInstanceId = processInstanceId; f.server.restarting = restarting;
+      return new Response(JSON.stringify({ authenticated: true, setup_required: false, csrf_token: 'fixture-csrf', runtime: { connected: true, mode: 'telegram', listening: true }, stats: {}, download_state: 'continue', process_instance_id: processInstanceId, restarting }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    f.byId('settings-restart-instance').click();
+    await waitFor(() => polls === 2 && !!releaseSecondStatus);
+    assert.match(f.byId('settings-restart-instance-status').textContent, /等待新程序启动/);
+    assert.doesNotMatch(f.byId('settings-restart-instance-status').textContent, /已确认新程序启动/);
+    assert.equal(f.byId('settings-restart-instance').disabled, true);
+    releaseSecondStatus();
+    await waitFor(() => f.byId('settings-restart-instance-status').textContent.includes('已确认新程序启动'));
+    const request = f.calls.find(call => call.endpoint === '/restart' && call.method === 'POST');
+    assert.deepEqual(request.body, {});
+    assert.equal(request.options.headers['X-CSRF-Token'], 'fixture-csrf');
+    assert.equal(request.options.headers['Content-Type'], 'application/json');
+    assert.equal(request.options.credentials, 'same-origin');
+    assert.equal(f.server.restartRequests, 1);
+    assert.equal(polls, 4);
+    assert.match(f.byId('settings-restart-instance-status').textContent, /监听地址或端口/);
+    assert.equal(f.byId('settings-restart-instance').disabled, false);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('program restart survives the expected connection gap and proxy errors without resubmitting', async () => {
+  const f = fixture({ hash: '#settings' });
+  try {
+    await waitFor(() => !f.byId('settings-form').hidden);
+    let polls = 0;
+    f.server.overrides.set('GET /status', async () => {
+      polls += 1;
+      if (polls === 1) throw new f.win.TypeError('fixture connection reset during exec');
+      if (polls === 2) return new Response('<html>upstream restarting</html>', { status: 502 });
+      return new Response(JSON.stringify({ authenticated: true, setup_required: false, csrf_token: 'fixture-csrf', runtime: { connected: true, mode: 'telegram', listening: true }, stats: {}, download_state: 'continue', process_instance_id: 'process-2', restarting: false }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    f.byId('settings-restart-instance').click();
+    await waitFor(() => f.byId('settings-restart-instance-status').textContent.includes('已确认新程序启动'));
+    assert.equal(polls, 3);
+    assert.equal(f.server.restartRequests, 1);
+    assert.doesNotMatch(f.byId('toasts').textContent, /未能确认/);
+    assert.equal(f.byId('settings-save').disabled, false);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('program restart ignores duplicate clicks while its request is in flight', async () => {
+  const f = fixture({ hash: '#settings' });
+  let releasePost;
+  try {
+    await waitFor(() => !f.byId('settings-form').hidden);
+    f.server.overrides.set('POST /restart', async () => {
+      f.server.restartRequests += 1;
+      await new Promise(resolve => { releasePost = resolve; });
+      return new Response(JSON.stringify({ restarting: true, already_requested: false, process_instance_id: 'process-1' }), { status: 202, headers: { 'Content-Type': 'application/json' } });
+    });
+    f.server.overrides.set('GET /status', async () => new Response(JSON.stringify({ authenticated: true, setup_required: false, csrf_token: 'fixture-csrf', runtime: { connected: true, mode: 'telegram', listening: true }, stats: {}, download_state: 'continue', process_instance_id: 'process-2', restarting: false }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    f.byId('settings-restart-instance').click();
+    await waitFor(() => !!releasePost);
+    const button = f.byId('settings-restart-instance');
+    assert.equal(button.disabled, true);
+    button.dispatchEvent(new f.win.MouseEvent('click', { bubbles: true }));
+    await tick();
+    assert.equal(f.calls.filter(call => call.endpoint === '/restart' && call.method === 'POST').length, 1);
+    releasePost();
+    await waitFor(() => f.byId('settings-restart-instance-status').textContent.includes('已确认新程序启动'));
+    assert.equal(f.server.restartRequests, 1);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('program restart HTTP errors stay uncertain and give refresh/address guidance', async () => {
+  const f = fixture({ hash: '#settings' });
+  try {
+    await waitFor(() => !f.byId('settings-form').hidden);
+    f.server.overrides.set('POST /restart', async () => new Response('{"error":"unsupported"}', { status: 503, headers: { 'Content-Type': 'application/json' } }));
+    f.byId('settings-restart-instance').click();
+    await waitFor(() => f.byId('settings-restart-instance-status').textContent.includes('未能确认新程序已启动'));
+    const status = f.byId('settings-restart-instance-status').textContent;
+    assert.match(status, /不支持程序内重启/);
+    assert.match(status, /手动刷新/);
+    assert.match(status, /监听地址或端口/);
+    assert.doesNotMatch(status, /已确认新程序启动/);
+    assert.equal(f.calls.filter(call => call.endpoint === '/status').length, 1);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('program restart timeout never reports success when the old process keeps returning 200', async () => {
+  const f = fixture({ hash: '#settings' });
+  try {
+    await waitFor(() => !f.byId('settings-form').hidden);
+    let statusReads = 0, now = 0;
+    f.win.Date.now = () => { now += 60000; return now; };
+    f.server.overrides.set('GET /status', async () => {
+      statusReads += 1;
+      return new Response(JSON.stringify({ authenticated: true, setup_required: false, csrf_token: 'fixture-csrf', runtime: { connected: true, mode: 'telegram', listening: true }, stats: {}, download_state: 'continue', process_instance_id: 'process-1', restarting: false }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    f.byId('settings-restart-instance').click();
+    await waitFor(() => f.byId('settings-restart-instance-status').textContent.includes('未能确认新程序已启动'));
+    const status = f.byId('settings-restart-instance-status').textContent;
+    assert.match(status, /超时/);
+    assert.match(status, /手动刷新/);
+    assert.match(status, /监听地址或端口/);
+    assert.doesNotMatch(status, /已确认新程序启动/);
+    assert.equal(statusReads, 1);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('expired session during restart returns to login without showing server error details', async () => {
+  const f = fixture({ hash: '#settings' });
+  try {
+    await waitFor(() => !f.byId('settings-form').hidden);
+    f.server.overrides.set('GET /status', async () => new Response('{"error":"fixture-private-session-detail"}', { status: 401, headers: { 'Content-Type': 'application/json' } }));
+    f.byId('settings-restart-instance').click();
+    await waitFor(() => !f.byId('auth').hidden);
+    assert.match(f.byId('auth-error').textContent, /会话已过期/);
+    assert.doesNotMatch(f.byId('toasts').textContent, /fixture-private-session-detail/);
     assert.deepEqual(f.errors, []);
   } finally { f.dom.window.close(); }
 });

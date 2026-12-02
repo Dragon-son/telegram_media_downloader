@@ -227,7 +227,7 @@ enable_download_txt: false
   - `file_name` - File name (may be empty)
   - `caption` - The title of the message (may be empty)
 - **file_name_prefix_split** - Custom file name prefix symbol, the default is `-`
-- **max_download_task** - Maximum number of parallel download tasks (default: 5). When the Organizer runtime is enabled, this also controls how many durable queue jobs may be processed at once. Restart is required after changes.
+- **max_download_task** - Maximum number of parallel download tasks (default: 5). When the Organizer runtime is enabled, this also controls how many durable queue jobs may be processed at once. After saving changes in Project Settings, use the restart-program button to apply them: Python is re-executed in place without restarting the container or accessing the Docker socket. The web UI and active downloads may be briefly interrupted; durable jobs follow the existing recovery rules. Reconnect using the new address if the listening host or port changed. Explicit offline-management mode does not support this action.
 - **max_concurrent_transmissions** - Telegram file-transfer concurrency; it is not the number of queued jobs processed at once. Increase `max_download_task` to run more queue jobs simultaneously.
 - **hide_file_name** - Whether to hide the web interface file name, default `false`
 - **web_host** - Web host

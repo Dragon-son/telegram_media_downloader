@@ -3,6 +3,7 @@ import asyncio
 import logging
 import os
 import shutil
+import sys
 import time
 from typing import List, Optional, Tuple, Union
 
@@ -838,7 +839,7 @@ async def run_until_all_task_finish():
                 finish = False
 
         organizer_active = _organizer_runtime is not None and _organizer_runtime.running
-        if (not app.bot_token and finish and not organizer_active) or app.restart_program:
+        if (not app.bot_token and finish and not organizer_active) or app.restart_program or app.restart_requested:
             break
 
         await asyncio.sleep(1)
@@ -848,6 +849,29 @@ def _exec_loop():
     """Exec loop"""
 
     app.loop.run_until_complete(run_until_all_task_finish())
+
+
+async def _cancel_download_tasks(tasks):
+    """Finish cancellation before closing the client or saving retry state."""
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _restart_process():
+    """Replace Python in place: keep the PID and the container running."""
+    logger.info("Restarting program to apply saved settings...")
+    # Werkzeug retains an inheritable listener for its own reloader. Our
+    # re-exec must close that descriptor, otherwise the new server cannot bind.
+    listener = os.environ.pop("WERKZEUG_SERVER_FD", None)
+    if listener is not None:
+        os.set_inheritable(int(listener), False)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # orig_argv also preserves interpreter flags such as -u and -m.
+    original = getattr(sys, "orig_argv", [sys.executable] + sys.argv)
+    os.execv(sys.executable, [sys.executable] + original[1:])
 
 
 async def start_server(client: pyrogram.Client):
@@ -891,7 +915,7 @@ def main():
             app.loop.run_until_complete(_organizer_runtime.start())
         logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
 
-        app.loop.create_task(download_all_chat(client))
+        tasks.append(app.loop.create_task(download_all_chat(client)))
         for _ in range(app.max_download_task):
             task = app.loop.create_task(worker(client))
             tasks.append(task)
@@ -912,9 +936,8 @@ def main():
             app.loop.run_until_complete(_organizer_runtime.stop())
         if app.bot_token:
             app.loop.run_until_complete(stop_download_bot())
+        app.loop.run_until_complete(_cancel_download_tasks(tasks))
         app.loop.run_until_complete(stop_server(client))
-        for task in tasks:
-            task.cancel()
         logger.info(_t("Stopped!"))
         # check_for_updates(app.proxy)
         logger.info(f"{_t('update config')}......")
@@ -927,6 +950,13 @@ def main():
         )
 
 
-if __name__ == "__main__":
+def _run_program():
+    """Only an explicit one-shot UI request restarts after successful cleanup."""
     if _check_config():
         main()
+        if app.restart_requested:
+            _restart_process()
+
+
+if __name__ == "__main__":
+    _run_program()

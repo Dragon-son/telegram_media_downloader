@@ -4,6 +4,8 @@
 
   const API = '/api/organizer';
   const POLL_MS = 8000;
+  const RESTART_POLL_MS = 1000;
+  const RESTART_TIMEOUT_MS = 120000;
   const PAGE_SIZE = 20;
   const ARCHIVE_SIZE = 24;
   const ARCHIVE_VERIFY_SIZE = 1000;
@@ -56,7 +58,7 @@
     authenticated: false, setup: false, csrf: '', status: null, page: 'overview',
     data: { channels: null, downloads: null, jobs: null, overviewJobs: null, archives: null, plugins: null, events: null },
     errors: {}, pending: {}, serial: {}, jobOffset: 0, jobStatus: '', archiveOffset: 0,
-    plugin: null, pluginRequest: 0, pluginBusy: false, settings: null, settingsBusy: false, settingsDirty: false, settingsNeedsRecheck: false, settingsFields: [],
+    plugin: null, pluginRequest: 0, pluginBusy: false, settings: null, settingsBusy: false, settingsDirty: false, settingsNeedsRecheck: false, settingsFields: [], restartBusy: false,
     channelId: null, backfillId: null, dialogBaseline: {}, pollTimer: null, refreshInFlight: false,
     archiveBusy: null, archiveDetailKey: null, expandedGroups: new Set(), retryPending: new Set(), cancelPending: new Set(),
   };
@@ -157,7 +159,11 @@
     let text;
     try { text = await response.text(); } catch (_) { throw new Error('无法读取服务端响应，请重试。'); }
     let body;
-    try { body = text ? JSON.parse(text) : {}; } catch (_) { throw new Error(`API 返回了非 JSON 内容（HTTP ${response.status}），请检查管理服务路由。`); }
+    try { body = text ? JSON.parse(text) : {}; } catch (_) {
+      const error = new Error(`API 返回了非 JSON 内容（HTTP ${response.status}），请检查管理服务路由。`);
+      error.status = response.status;
+      throw error;
+    }
     if (!isObject(body)) throw new Error('API 响应不符合约定：需要 JSON envelope 对象。');
     if (!response.ok || own(body, 'error')) {
       const error = new Error(printable(body.error || body.message, `请求失败（HTTP ${response.status}）`));
@@ -181,11 +187,16 @@
         method, headers, credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
         ...(method !== 'GET' ? { body: JSON.stringify(options.body || {}) } : {}),
       });
-      return await decodeResponse(response);
+      const body = await decodeResponse(response);
+      if (options.expectedStatus !== undefined && response.status !== options.expectedStatus) throw new Error(`请求返回 HTTP ${response.status}，预期 HTTP ${options.expectedStatus}。`);
+      return body;
     } catch (error) {
       if (error.status === 401 && state.authenticated) expireSession();
-      if (error.name === 'AbortError') throw new Error('请求超时，服务端可能仍在处理。请刷新记录确认后再重试。');
-      if (error instanceof TypeError) throw new Error('无法连接管理 API，请检查网络或隔离实例是否已启动。');
+      if (error.name === 'AbortError' || error instanceof TypeError) {
+        const failure = new Error(error.name === 'AbortError' ? '请求超时，服务端可能仍在处理。请刷新记录确认后再重试。' : '无法连接管理 API，请检查网络或管理服务是否可用。');
+        failure.retryable = true;
+        throw failure;
+      }
       throw error;
     } finally { clearTimeout(timer); }
   }
@@ -1398,10 +1409,84 @@
     verify(patch, verification.settings);
     await loadSettings();
     const fields = Array.isArray(response.restart_required) ? response.restart_required : [];
-    const restart = fields.length ? `以下设置需手动重启隔离实例后生效：${fields.join('、')}。` : response.restart_required === true ? '部分设置需手动重启隔离实例后生效。' : '配置已保存。运行端未列出额外的重启项；连接类配置通常在下次启动时生效。';
+    const restart = fields.length ? `以下设置需重启程序后生效：${fields.join('、')}。` : response.restart_required === true ? '部分设置需重启程序后生效。' : '配置已保存。运行端未列出额外的重启项；连接类配置通常在下次启动时生效。';
     $('settings-restart').textContent = restart; $('settings-restart').hidden = false;
     toast(fields.length || response.restart_required === true ? '设置已保存，部分配置需要重启。' : '设置已保存并重新读取确认。');
     } finally { lockSettings(false); }
+  }
+
+  function setRestartStatus(message, tone = '') {
+    const node = $('settings-restart-instance-status');
+    node.textContent = message || '';
+    node.hidden = !message;
+    node.className = tone === 'danger' ? 'field-help error-reason' : 'field-help';
+  }
+  async function waitForNewProcess(oldProcessInstanceId) {
+    const deadline = Date.now() + RESTART_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      let reachable = false;
+      try {
+        if (!(await refreshStatus())) return false;
+        reachable = true;
+      } catch (error) {
+        if (!state.authenticated) return false;
+        // Brief connection failures and proxy errors are expected during exec.
+        // Retry reads only; never resend the mutating restart request.
+        if (!error.retryable && ![502, 503, 504].includes(error.status)) throw error;
+      }
+      if (reachable) {
+        const latest = state.status;
+        if (!latest || typeof latest.process_instance_id !== 'string' || !latest.process_instance_id) throw new Error('状态接口缺少程序启动标识，无法确认重启结果。');
+        if (typeof latest.restarting !== 'boolean') throw new Error('状态接口缺少 restarting 状态，无法确认重启结果。');
+        if (latest.process_instance_id !== oldProcessInstanceId && latest.restarting === false) return true;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await new Promise(resolve => window.setTimeout(resolve, Math.min(RESTART_POLL_MS, remaining)));
+    }
+    return false;
+  }
+  async function restartProgram() {
+    if (state.restartBusy) return;
+    if (state.settingsBusy) {
+      setRestartStatus('设置正在读取或保存，请完成后再重启程序。', 'danger');
+      return;
+    }
+    if (state.settingsDirty) {
+      setRestartStatus('检测到未保存的设置，请先保存设置，再重启程序。', 'danger');
+      toast('请先保存设置，再重启程序。', true);
+      return;
+    }
+    if (!state.settings) {
+      setRestartStatus('设置尚未读取，请重新读取设置后再重试。', 'danger');
+      toast('设置尚未读取，未提交重启请求。', true);
+      return;
+    }
+    if (!state.authenticated) return;
+    if (!window.confirm('重启当前 Python 程序并应用已保存的设置？\n\n网页管理与正在进行的下载可能短暂中断。若监听地址或端口已修改，请在重启后使用新的地址访问。')) return;
+
+    state.restartBusy = true;
+    lockSettings(true);
+    try {
+      setRestartStatus('正在提交程序重启请求…');
+      const accepted = await api('/restart', { method: 'POST', body: {}, expectedStatus: 202 });
+      if (accepted.restarting !== true || typeof accepted.already_requested !== 'boolean' || typeof accepted.process_instance_id !== 'string' || !accepted.process_instance_id) {
+        throw new Error('重启接口未返回有效的请求确认，未开始等待启动结果。');
+      }
+      setRestartStatus('重启请求已接受；正在等待新程序启动，网页与下载可能短暂中断…');
+      const started = await waitForNewProcess(accepted.process_instance_id);
+      if (!state.authenticated) return;
+      if (!started) throw new Error('等待新程序启动超时。');
+      $('settings-restart').hidden = true;
+      setRestartStatus('已确认新程序启动。如监听地址或端口已变更，请从新的地址访问。');
+      toast('程序已重启，并已确认新程序启动。');
+    } catch (error) {
+      if (!state.authenticated) return;
+      const detail = error.status === 503 ? '服务端当前不支持程序内重启。' : error.message || '请求失败。';
+      const message = `未能确认新程序已启动，未标记为成功。${detail}请手动刷新；若监听地址或端口已变更，请访问新的地址或端口。`;
+      setRestartStatus(message, 'danger');
+      throw new Error(message);
+    } finally { state.restartBusy = false; lockSettings(false); }
   }
 
   function eventRow(event) {
@@ -1503,6 +1588,7 @@
     $('settings-form').addEventListener('change', updateSettingsDirty);
     $('settings-form').addEventListener('submit', event => { event.preventDefault(); void run($('settings-save'), saveSettings, 'settings-error'); });
     $('settings-reload').addEventListener('click', () => void run($('settings-reload'), async () => { if (!state.settingsDirty || window.confirm('重新读取会丢弃未保存的设置，是否继续？')) await loadSettings(); }, 'settings-error'));
+    $('settings-restart-instance').addEventListener('click', () => void run($('settings-restart-instance'), restartProgram));
     $('event-search').addEventListener('input', renderEvents); $('event-level').addEventListener('change', renderEvents);
     void bootstrap();
   }
