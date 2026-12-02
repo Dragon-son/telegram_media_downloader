@@ -28,6 +28,8 @@ test('local assets, seven real routes, tokens and no HTML injection sinks', () =
   assert.match(html, /只重启当前 Python 程序/);
   assert.doesNotMatch(html, /Compose 配置启用了容器自动重启|手动重启隔离实例/);
   assert.match(css, /var\(--border\)/);
+  assert.match(css, /\.archive-reaction-row/);
+  assert.match(css, /\.archive-reaction-refresh/);
   assert.doesNotMatch(css, /#333\b/i);
   assert.match(css, /:focus-visible/);
   assert.match(css, /prefers-reduced-motion/);

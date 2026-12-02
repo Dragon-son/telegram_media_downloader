@@ -304,6 +304,12 @@ dialog::backdrop { background: var(--overlay); }
 .dialog-body > .muted { margin-bottom: 16px; font-size: 12px; }
 .dialog-footer { display: flex; justify-content: flex-end; gap: 10px; padding: 17px 25px; border-top: 1px solid var(--border); background: var(--surface); }
 .detail-plot { white-space: pre-wrap; font-size: 13px; line-height: 1.9; margin: 14px 0 20px; color: var(--muted); }
+.archive-reaction-row { display: flex; align-items: flex-start; gap: 12px; margin: 16px 0 20px; padding: 14px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.archive-reaction-refresh { width: 36px; height: 36px; min-height: 36px; margin-top: -2px; }
+.archive-reaction-content { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 12px; }
+.archive-reaction-content strong { font-size: 12px; font-weight: 600; }
+.archive-reaction-values { color: var(--text); overflow-wrap: anywhere; }
+.archive-reaction-updated { color: var(--subtle); }
 .detail-data { margin-top: 20px; border: 1px solid var(--border); padding: 15px; border-radius: var(--radius-sm); background: var(--field); }
 .toasts { position: fixed; bottom: 23px; right: 25px; display: flex; flex-direction: column; gap: 10px; z-index: 90; max-width: min(440px, calc(100vw - 32px)); pointer-events: none; }
 .toast { display: flex; align-items: flex-start; gap: 12px; padding: 14px 15px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-raised); box-shadow: var(--shadow); color: var(--text); font-size: 12px; pointer-events: auto; }

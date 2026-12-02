@@ -52,6 +52,28 @@ def _message(value):
                 clean["source_url"] = urlunsplit((url.scheme, url.hostname, url.path, "", ""))
         except ValueError:
             raise OrganizerError("Invalid Telegram source URL") from None
+    if "reaction_counts" in value:
+        counts = value["reaction_counts"]
+        if not isinstance(counts, list) or len(counts) > 100:
+            raise OrganizerError("reaction_counts must be a bounded list")
+        clean["reaction_counts"] = []
+        for entry in counts:
+            if not isinstance(entry, dict):
+                raise OrganizerError("Invalid reaction count")
+            count = entry.get("count")
+            emoji, label = entry.get("emoji"), entry.get("label")
+            if type(count) is not int or count < 0:
+                raise OrganizerError("reaction count must be a nonnegative integer")
+            if emoji is not None:
+                if not isinstance(emoji, str) or not emoji or len(emoji.encode("utf-8")) > 256:
+                    raise OrganizerError("Invalid reaction emoji")
+                clean["reaction_counts"].append({"emoji": emoji, "count": count})
+            elif isinstance(label, str) and label and len(label.encode("utf-8")) <= 512:
+                clean["reaction_counts"].append({"label": label, "count": count})
+            else:
+                raise OrganizerError("Reaction count needs an emoji or label")
+    if "reaction_counts_checked_at" in value:
+        clean["reaction_counts_checked_at"] = _text(value["reaction_counts_checked_at"], "reaction_counts_checked_at", 64)
     media = value.get("media", [])
     if not isinstance(media, list) or len(media) > MAX_MEDIA:
         raise OrganizerError("Media must be a list with at most 256 entries")

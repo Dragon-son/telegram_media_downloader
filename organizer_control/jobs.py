@@ -388,6 +388,35 @@ class JobStore:
             self._set_cursor(conn, channel_id, cursor)
             return rows
 
+    def update_archive_reactions(self, job_id, item_index, *, expected_chat_id,
+                                 expected_message_id, source_updates):
+        """Persist a reaction snapshot only while the completed archive source is unchanged."""
+        if not isinstance(source_updates, Mapping):
+            raise ValidationError('source_updates 必须是对象')
+        allowed = {'reaction_counts', 'reaction_counts_checked_at', 'chat_title', 'source_url'}
+        if set(source_updates) - allowed:
+            raise ValidationError('reaction 更新包含不支持的字段')
+        with self._connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            job = self._get(conn, job_id)
+            result = job.get('result')
+            items = result.get('items') if isinstance(result, dict) else None
+            if (job.get('status') != 'completed' or not isinstance(items, list)
+                    or type(item_index) is not int or not 0 <= item_index < len(items)
+                    or not isinstance(items[item_index], dict) or items[item_index].get('archive_deleted')):
+                raise NotFoundError('归档作品不存在或已删除')
+            source = result.get('source') if isinstance(result.get('source'), dict) else None
+            if source is None:
+                source = dict(job.get('source') or {})
+            if (str(source.get('chat_id')) != str(expected_chat_id)
+                    or str(source.get('message_id')) != str(expected_message_id)):
+                raise ConflictError('归档来源消息已变化，请重新读取后再刷新')
+            source.update(dict(source_updates))
+            result['source'] = source
+            conn.execute('UPDATE jobs SET result=?,updated_at=? WHERE id=?',
+                         (encode(result), now(), str(job_id)))
+            return self._get(conn, job_id)
+
     def mark_archive_deleted(self, reference, item_index, revision):
         """Preserve stable item offsets and history; mark every duplicate audit row.
 

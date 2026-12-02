@@ -143,6 +143,21 @@ class HTTPTests(unittest.TestCase):
                                       json={'delete_files': True, 'expected_revision': 'a' * 64})
         self.assertEqual(403, rejected.status_code)
 
+    def test_archive_reaction_refresh_route_requires_auth_and_csrf(self):
+        self.assertEqual(401, self.client.post('/api/organizer/archives/job-x/2/reactions', json={}).status_code)
+        self.login()
+        with mock.patch.object(self.service, 'refresh_archive_reactions', return_value={
+                'job_id': 'job-x', 'index': 2, 'source_chat_title': '频道',
+                'source_message_url': 'https://t.me/source/123',
+                'reaction_counts': [{'emoji': '👍', 'count': 3}],
+                'reaction_counts_checked_at': '2026-12-02T05:01:00+00:00'}) as refresh:
+            rejected = self.client.post('/api/organizer/archives/job-x/2/reactions', json={})
+            self.assertEqual(403, rejected.status_code)
+            response = self.write('POST', '/archives/job-x/2/reactions', {})
+            self.assertEqual(200, response.status_code, response.get_json())
+            self.assertEqual('频道', response.get_json()['source_chat_title'])
+            refresh.assert_called_once_with('job-x', 2)
+
     def test_status_private_bootstrap_and_offline(self):
         status = self.status()
         self.assertFalse(status['authenticated'])

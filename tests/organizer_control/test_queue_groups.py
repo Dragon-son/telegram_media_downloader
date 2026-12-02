@@ -6,6 +6,7 @@ from copy import deepcopy
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any, cast
 import json
 import sqlite3
 import sys
@@ -315,6 +316,34 @@ class RuntimeMessageGroupingTests(unittest.TestCase):
         self.assertEqual([stored["id"]], group["job_ids"])
         self.assertEqual(15, result["download_speed"])
         self.assertEqual("continue", result["download_state"])
+
+    def test_archive_message_snapshot_keeps_source_link_chat_and_supported_reactions(self):
+        chat = SimpleNamespace(id=CHAT, title="来源频道", username="source_channel")
+        reactions = SimpleNamespace(results=[
+            SimpleNamespace(count=12, reaction=SimpleNamespace(emoji="👍")),
+            {"count": 3, "reaction": {"emoticon": "❤️"}},
+            SimpleNamespace(count=0, reaction=SimpleNamespace(emoji="🎉")),
+        ])
+        first = SimpleNamespace(id=42, chat=chat, media_group_id=None, caption="caption",
+                                date=None, reactions=reactions,
+                                video=SimpleNamespace(file_name="42.mp4", mime_type="video/mp4", file_size=100))
+        snapshot = cast(dict[str, Any], _serialize_group([first], CHAT))
+        self.assertEqual("来源频道", snapshot["chat_title"])
+        self.assertEqual("https://t.me/source_channel/42", snapshot["source_url"])
+        self.assertEqual([{"emoji": "👍", "count": 12}, {"emoji": "❤️", "count": 3}],
+                         snapshot["reaction_counts"])
+        self.assertTrue(snapshot["reaction_counts_checked_at"].endswith("+00:00"))
+
+    def test_unknown_reaction_shape_is_not_fabricated_as_zero(self):
+        chat = SimpleNamespace(id=CHAT, title="来源频道")
+        message = SimpleNamespace(id=43, chat=chat, media_group_id=None, caption="caption",
+                                  date=None, reactions=SimpleNamespace(results="unexpected"))
+        snapshot = cast(dict[str, Any], _serialize_group([message], CHAT))
+        self.assertNotIn("reaction_counts", snapshot)
+        self.assertNotIn("reaction_counts_checked_at", snapshot)
+        empty = cast(dict[str, Any], _serialize_group([SimpleNamespace(id=44, chat=chat, media_group_id=None,
+                                                   caption="", date=None, reactions=None)], CHAT))
+        self.assertEqual([], empty["reaction_counts"])
 
     def test_no_byte_callback_data_remains_unknown_in_group_but_flat_contract_kept(self):
         self.stat._download_result[CHAT] = {11: {"file_name": "unknown.bin"}}

@@ -4,6 +4,7 @@ The runtime never owns or starts the supplied Pyrogram client. Its service
 adapter stores only JSON metadata in SQLite; Telegram objects stay in memory.
 """
 import asyncio
+from concurrent.futures import TimeoutError as FutureTimeoutError
 import hashlib
 import inspect
 import json
@@ -1564,6 +1565,71 @@ class TelegramRuntime:
         self._assert_message_chat(chat_id, messages)
         return messages
 
+    def refresh_archive_reactions(self, job_id, item_index):
+        """Fetch one archived source message on the already-running Telegram loop."""
+        loop = self._loop
+        if not self._connected() or loop is None or loop.is_closed() or not loop.is_running():
+            raise UnavailableError("Telegram 运行时未连接，暂时无法刷新反应数量")
+        try:
+            if asyncio.get_running_loop() is loop:
+                raise UnavailableError("请从管理网页线程提交反应刷新请求")
+        except RuntimeError:
+            pass
+        future = asyncio.run_coroutine_threadsafe(
+            self._refresh_archive_reactions(job_id, item_index), loop)
+        try:
+            return future.result(timeout=20)
+        except FutureTimeoutError as exc:
+            future.cancel()
+            raise UnavailableError("读取 Telegram 反应数量超时，请稍后重试") from exc
+
+    async def _refresh_archive_reactions(self, job_id, item_index):
+        jobs = self._job_store()
+        if jobs is None:
+            raise UnavailableError("归档任务存储不可用")
+        job = jobs.get(job_id)
+        result = job.get("result") or {}
+        items = result.get("items") if isinstance(result, dict) else None
+        if (job.get("status") != "completed" or not isinstance(items, list)
+                or type(item_index) is not int or not 0 <= item_index < len(items)
+                or not isinstance(items[item_index], dict) or items[item_index].get("archive_deleted")):
+            raise NotFoundError("归档作品不存在或已删除")
+        source = result.get("source") if isinstance(result, dict) else None
+        if not isinstance(source, dict):
+            source = job.get("source") if isinstance(job.get("source"), dict) else {}
+        chat_id = source.get("chat_id")
+        raw_message_id = source.get("message_id")
+        numeric_chat_id = _numeric_chat_id(chat_id)
+        if (numeric_chat_id is None or type(raw_message_id) not in (int, str)
+                or not re.fullmatch(r"[0-9]+", str(raw_message_id))):
+            raise UnavailableError("归档缺少可验证的 Telegram 来源消息身份")
+        message_id = int(str(raw_message_id))
+        if message_id <= 0:
+            raise UnavailableError("归档缺少可验证的 Telegram 来源消息身份")
+        try:
+            messages = await self._get_messages(numeric_chat_id, [message_id])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            raise UnavailableError("读取 Telegram 消息反应失败（{}）".format(type(exc).__name__)) from exc
+        if not messages:
+            raise NotFoundError("Telegram 来源消息已删除或当前账号无法访问")
+        message = messages[0]
+        returned_message_id = getattr(message, "id", None)
+        if not isinstance(returned_message_id, int) or isinstance(returned_message_id, bool) or returned_message_id != message_id:
+            raise UnavailableError("Telegram 返回的消息 ID 与归档来源不一致")
+        chat = getattr(message, "chat", None)
+        chat_title = (getattr(chat, "title", None) or getattr(chat, "first_name", None)
+                      or source.get("chat_title") or str(numeric_chat_id))
+        return {
+            "chat_id": numeric_chat_id,
+            "message_id": message_id,
+            "chat_title": str(chat_title),
+            "source_url": _telegram_message_link(message, chat_id),
+            "reaction_counts": _message_reaction_counts(message),
+            "reaction_counts_checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+
     async def _call_engine(self, method_name, *args):
         engine = getattr(self.service, "engine", None)
         if engine is None:
@@ -1790,6 +1856,62 @@ def _media_descriptor(message):
     return None
 
 
+def _message_reaction_counts(message):
+    """Normalize supported reaction summaries; None means the shape is unknown."""
+    if not hasattr(message, "reactions"):
+        return None
+    container = getattr(message, "reactions")
+    if container is None:
+        return []  # A successfully fetched message with no reaction summary has zero reactions.
+
+    def field(value, name, default=None):
+        return value.get(name, default) if isinstance(value, dict) else getattr(value, name, default)
+
+    values = field(container, "results")
+    if values is None:
+        values = field(container, "reactions")
+    if values is None and isinstance(container, (list, tuple)):
+        values = container
+    if not isinstance(values, (list, tuple)) or len(values) > 100:
+        return None
+    normalized = []
+    for value in values:
+        count = field(value, "count")
+        if type(count) is not int or count < 0:
+            return None
+        if count == 0:
+            continue
+        reaction = field(value, "reaction", value)
+        if isinstance(reaction, str):
+            emoji, label = reaction, None
+        else:
+            emoji = field(reaction, "emoji") or field(reaction, "emoticon")
+            label = field(reaction, "label")
+        if isinstance(emoji, str) and emoji:
+            normalized.append({"emoji": emoji[:64], "count": count})
+        else:
+            normalized.append({"label": str(label or "自定义表情")[:128], "count": count})
+    return normalized
+
+
+def _telegram_message_link(message, chat_id):
+    """Prefer Pyrogram's canonical link, then derive supported channel links."""
+    value = getattr(message, "link", None)
+    if isinstance(value, str) and value.startswith(("https://t.me/", "https://telegram.me/")):
+        return value
+    chat = getattr(message, "chat", None)
+    username = getattr(chat, "username", None)
+    message_id = getattr(message, "id", None)
+    if type(message_id) is not int or message_id <= 0:
+        return None
+    if isinstance(username, str) and re.fullmatch(r"[A-Za-z0-9_]{1,32}", username):
+        return "https://t.me/{}/{}".format(username, message_id)
+    match = re.fullmatch(r"-100([0-9]+)", str(chat_id))
+    if match:
+        return "https://t.me/c/{}/{}".format(match.group(1), message_id)
+    return None
+
+
 def _serialize_group(group, fallback_chat_id):
     messages = sorted(group, key=lambda item: int(item.id))
     first = messages[0]
@@ -1809,16 +1931,21 @@ def _serialize_group(group, fallback_chat_id):
         if descriptor:
             media.append(descriptor)
     group_id = getattr(first, "media_group_id", None)
+    reactions = _message_reaction_counts(first)
     result = {
         "chat_id": chat_id,
         "chat_title": str(chat_title),
         "message_id": int(first.id),
+        "source_url": _telegram_message_link(first, chat_id),
         "message_ids": [int(item.id) for item in messages],
         "media_group_id": str(group_id) if group_id else None,
         "caption": caption,
         "date": date_value.isoformat() if hasattr(date_value, "isoformat") else str(date_value or ""),
         "media": media,
     }
+    if reactions is not None:
+        result["reaction_counts"] = reactions
+        result["reaction_counts_checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     return _json_value(result)
 
 

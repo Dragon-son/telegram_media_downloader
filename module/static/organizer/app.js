@@ -60,7 +60,7 @@
     errors: {}, pending: {}, serial: {}, jobOffset: 0, jobStatus: '', archiveOffset: 0,
     plugin: null, pluginRequest: 0, pluginBusy: false, settings: null, settingsBusy: false, settingsDirty: false, settingsNeedsRecheck: false, settingsFields: [], restartBusy: false,
     channelId: null, backfillId: null, dialogBaseline: {}, pollTimer: null, refreshInFlight: false,
-    archiveBusy: null, archiveDetailKey: null, expandedGroups: new Set(), retryPending: new Set(), cancelPending: new Set(),
+    archiveBusy: null, archiveReactionBusy: null, archiveDetailKey: null, expandedGroups: new Set(), retryPending: new Set(), cancelPending: new Set(),
   };
 
   function isObject(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
@@ -152,6 +152,15 @@
     try {
       const url = new URL(value, origin);
       if (url.origin !== origin || !/^\/api\/organizer\/archives\/[^/]+\/\d+\/poster$/.test(url.pathname)) return null;
+      return url.href;
+    } catch (_) { return null; }
+  }
+  function safeTelegramURL(value) {
+    if (typeof value !== 'string' || !value || value.length > 4096) return null;
+    try {
+      const url = new URL(value);
+      if (url.protocol !== 'https:' || !['t.me', 'telegram.me'].includes(url.hostname.toLowerCase())
+          || url.username || url.password || url.port || !url.pathname.startsWith('/')) return null;
       return url.href;
     } catch (_) { return null; }
   }
@@ -322,7 +331,7 @@
   async function loadResource(key, { strict = false } = {}) {
     // A deletion owns archive readback until reconciliation completes. Older
     // in-flight GETs are invalidated when it starts, including manual refreshes.
-    if (key === 'archives' && state.archiveBusy) return null;
+    if (key === 'archives' && (state.archiveBusy || state.archiveReactionBusy)) return null;
     const serial = (state.serial[key] || 0) + 1;
     state.serial[key] = serial;
     state.pending[key] = true;
@@ -975,7 +984,7 @@
     const actions = el('div', 'archive-delete-controls');
     const reason = archiveDeleteReason(item);
     const node = button(state.archiveBusy === archiveKey(item) ? '正在删除并核对…' : '删除记录及本地整理文件', 'trash', node => run(node, () => deleteArchive(item)), 'button small danger archive-delete');
-    node.disabled = !!reason || !!state.archiveBusy || !!state.errors.archives;
+    node.disabled = !!reason || !!state.archiveBusy || !!state.archiveReactionBusy || !!state.errors.archives;
     if (state.archiveBusy === archiveKey(item)) node.setAttribute('aria-busy', 'true');
     if (reason) node.title = reason;
     actions.append(node);
@@ -1004,7 +1013,7 @@
     return { present, records };
   }
   async function deleteArchive(item) {
-    if (state.archiveBusy) return;
+    if (state.archiveBusy || state.archiveReactionBusy) return;
     const reason = archiveDeleteReason(item);
     if (reason) throw new Error(reason);
     const latest = (collection('archives') || []).find(entry => archiveKey(entry) === archiveKey(item));
@@ -1043,11 +1052,83 @@
     setText('detail-kicker', kicker); setText('detail-title', printable(title));
     const pre = el('pre', 'detail-data', JSON.stringify(value, null, 2)); $('detail-body').replaceChildren(pre); $('detail-dialog').showModal();
   }
+  function archiveMessageLink(item) {
+    const url = safeTelegramURL(item.source_message_url);
+    if (!url) return el('span', 'muted', '暂无可用的消息链接');
+    const link = el('a', 'text-link', '打开 Telegram 原消息 ↗');
+    link.href = url; link.target = '_blank'; link.rel = 'noopener noreferrer';
+    return link;
+  }
+  function archiveReactionRow(item) {
+    const row = el('div', 'archive-reaction-row');
+    const refresh = button('', 'refresh', node => run(node, () => refreshArchiveReactions(item)), 'icon-button archive-reaction-refresh');
+    refresh.setAttribute('aria-label', '刷新反应数量'); refresh.title = '重新读取这条 Telegram 消息的反应数量';
+    refresh.disabled = !!state.archiveReactionBusy || !!state.archiveBusy;
+    const content = el('div', 'archive-reaction-content');
+    content.append(el('strong', '', '反应数量'));
+    const values = el('span', 'archive-reaction-values'); values.setAttribute('aria-live', 'polite');
+    if (!Array.isArray(item.reaction_counts)) values.textContent = '尚未记录';
+    else if (!item.reaction_counts.length) values.textContent = '暂无反应';
+    else {
+      item.reaction_counts.forEach((reaction, index) => {
+        if (index) values.append(document.createTextNode(' · '));
+        const label = typeof reaction.emoji === 'string' && reaction.emoji
+          ? reaction.emoji : printable(reaction.label, '自定义表情');
+        values.append(document.createTextNode(`${label} ${printable(reaction.count, '—')}`));
+      });
+    }
+    content.append(values);
+    if (item.reaction_counts_checked_at) content.append(el('small', 'archive-reaction-updated', `读取于 ${formatTime(item.reaction_counts_checked_at)}`));
+    row.append(refresh, content);
+    return row;
+  }
+  async function refreshArchiveReactions(item) {
+    if (state.archiveReactionBusy || state.archiveBusy) return;
+    const key = archiveKey(item);
+    state.archiveReactionBusy = key;
+    state.serial.archives = (state.serial.archives || 0) + 1;
+    state.pending.archives = false;
+    let updated = null;
+    try {
+      const body = await api(`/archives/${encodeURIComponent(item.job_id)}/${item.index}/reactions`, { method: 'POST', body: {} });
+      if (body.job_id !== item.job_id || body.index !== item.index
+          || !Array.isArray(body.reaction_counts)
+          || typeof body.reaction_counts_checked_at !== 'string'
+          || typeof body.source_chat_title !== 'string') {
+        throw new Error('反应刷新接口读回的作品身份或数据格式不一致。');
+      }
+      updated = { ...item,
+        source_chat_title: body.source_chat_title,
+        source_chat_id: body.source_chat_id,
+        source_message_id: body.source_message_id,
+        source_message_url: body.source_message_url,
+        reaction_counts: body.reaction_counts,
+        reaction_counts_checked_at: body.reaction_counts_checked_at };
+      const listing = state.data.archives;
+      if (listing && Array.isArray(listing.archives)) {
+        const index = listing.archives.findIndex(entry => archiveKey(entry) === key);
+        if (index >= 0) listing.archives[index] = { ...listing.archives[index], ...updated };
+      }
+      if ($('detail-dialog').open && state.archiveDetailKey === key) archiveDetail(updated);
+      toast('已读取并保存这条消息的最新反应数量。');
+    } finally {
+      state.archiveReactionBusy = null;
+      if ($('detail-dialog').open && state.archiveDetailKey === key) {
+        const latest = (state.data.archives?.archives || []).find(entry => archiveKey(entry) === key) || updated || item;
+        archiveDetail(latest);
+      }
+    }
+  }
   function archiveDetail(item) {
     state.archiveDetailKey = archiveKey(item);
     setText('detail-kicker', '归档作品'); setText('detail-title', printable(item.title));
-    const info = el('div'); definition(info, [['作者', item.author], ['归档目录', item.directory], ['来源任务', item.job_id], ['作品序号', item.index]]);
-    $('detail-body').replaceChildren(info, el('p', 'detail-plot', printable(item.plot, '暂无简介')), archiveDeleteControls(item), el('pre', 'detail-data', JSON.stringify(item, null, 2)));
+    const info = el('div');
+    definition(info, [['作者', item.author], ['归档目录', item.directory],
+      ['来源频道/群组', item.source_chat_title || item.source_chat_id || '未记录'],
+      ['消息链接', archiveMessageLink(item)], ['来源任务', item.job_id], ['作品序号', item.index]]);
+    $('detail-body').replaceChildren(info, archiveReactionRow(item),
+      el('p', 'detail-plot', printable(item.plot, '暂无简介')),
+      archiveDeleteControls(item), el('pre', 'detail-data', JSON.stringify(item, null, 2)));
     if (!$('detail-dialog').open) $('detail-dialog').showModal();
   }
 

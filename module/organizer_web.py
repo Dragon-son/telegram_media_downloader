@@ -298,6 +298,11 @@ def create_app(service: ManagementService, *, cookie_secure=False):
     def archives():
         return jsonify(service.archives(limit=integer_arg('limit', None), offset=integer_arg('offset', 0)))
 
+    @app.route(PREFIX + '/archives/<identifier>/<int:index>/reactions', methods=['POST'])
+    def refresh_archive_reactions(identifier, index):
+        body()
+        return jsonify(service.refresh_archive_reactions(identifier, index))
+
     @app.route(PREFIX + '/archives/<identifier>/<int:index>', methods=['DELETE'])
     def delete_archive(identifier, index):
         return jsonify(service.delete_archive(identifier, index, body()))

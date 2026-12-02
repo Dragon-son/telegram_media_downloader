@@ -33,6 +33,74 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
     } finally { f.dom.window.close(); }
   });
 
+  domTest('archive details show source chat, safe original-message link and refresh one reaction snapshot in place', async () => {
+    const f = fixture({ hash: '#archives' }); let release;
+    try {
+      f.server.archives = [archive(0, {
+        source_chat_title: '归档来源群组', source_chat_id: -10077, source_message_id: 42,
+        source_message_url: 'https://t.me/source_group/42',
+        reaction_counts: [{ emoji: '👍', count: 4 }],
+        reaction_counts_checked_at: '2026-12-02T05:00:00+00:00',
+      })];
+      await waitFor(() => f.byId('archives-list').querySelector('button[aria-label^="查看作品"]'));
+      [...f.byId('archives-list').querySelectorAll('button')].find(node => node.textContent.includes('作品详情')).click();
+      const details = f.byId('detail-body');
+      const definitionRows = [...details.querySelectorAll('.definition-row')];
+      assert.match(definitionRows[2].textContent, /来源频道\/群组.*归档来源群组/);
+      const link = definitionRows[3].querySelector('a');
+      assert.equal(link.href, 'https://t.me/source_group/42');
+      assert.equal(link.target, '_blank'); assert.match(link.rel, /noopener/); assert.match(link.rel, /noreferrer/);
+      const row = details.querySelector('.archive-reaction-row');
+      assert.equal(row.firstElementChild.getAttribute('aria-label'), '刷新反应数量');
+      assert.match(row.textContent, /👍 4/);
+      const beforeGets = f.calls.filter(call => call.endpoint === '/archives' && call.method === 'GET').length;
+      f.server.overrides.set('POST /archives/same-message/0/reactions', async () => {
+        await new Promise(resolve => { release = resolve; });
+        return response({ job_id: 'same-message', index: 0,
+          source_chat_title: '归档来源群组', source_chat_id: -10077, source_message_id: 42,
+          source_message_url: 'https://t.me/source_group/42',
+          reaction_counts: [{ emoji: '❤️', count: 9 }],
+          reaction_counts_checked_at: '2026-12-02T05:01:00+00:00' });
+      });
+      const refresh = row.querySelector('.archive-reaction-refresh'); refresh.click();
+      await waitFor(() => !!release);
+      assert.equal(refresh.disabled, true); assert.equal(refresh.getAttribute('aria-busy'), 'true');
+      await f.poll();
+      assert.equal(f.calls.filter(call => call.endpoint === '/archives' && call.method === 'GET').length, beforeGets);
+      release(); await waitFor(() => f.byId('detail-body').textContent.includes('❤️ 9'));
+      assert.equal(f.calls.filter(call => call.endpoint === '/archives' && call.method === 'GET').length, beforeGets);
+      const request = f.calls.find(call => call.endpoint === '/archives/same-message/0/reactions');
+      assert.equal(request.method, 'POST'); assert.deepEqual(request.body, {});
+      assert.equal(request.options.headers['X-CSRF-Token'], 'fixture-csrf');
+      assert.equal(request.options.credentials, 'same-origin');
+      assert.match(f.byId('toasts').textContent, /已读取并保存/);
+      assert.deepEqual(f.errors, []);
+    } finally { release?.(); f.dom.window.close(); }
+  });
+
+  domTest('failed reaction refresh preserves the previous snapshot and never reports zero', async () => {
+    const f = fixture({ hash: '#archives' });
+    try {
+      f.server.archives = [archive(0, { reaction_counts: [{ emoji: '👍', count: 5 }],
+        source_chat_title: '来源频道', source_message_url: 'javascript:alert(1)' })];
+      await waitFor(() => f.byId('archives-list').querySelector('button[aria-label^="查看作品"]'));
+      [...f.byId('archives-list').querySelectorAll('button')].find(node => node.textContent.includes('作品详情')).click();
+      assert.equal(f.byId('detail-body').querySelector('a'), null);
+      assert.match(f.byId('detail-body').textContent, /暂无可用的消息链接/);
+      const beforeGets = f.calls.filter(call => call.endpoint === '/archives' && call.method === 'GET').length;
+      f.server.overrides.set('POST /archives/same-message/0/reactions', async () =>
+        new Response('{"error":"读取失败"}', { status: 503, headers: { 'Content-Type': 'application/json' } }));
+      f.byId('detail-body').querySelector('.archive-reaction-refresh').click();
+      await waitFor(() => !!f.byId('toasts').querySelector('[role="alert"]'));
+      assert.match(f.byId('detail-body').textContent, /👍 5/);
+      assert.doesNotMatch(f.byId('detail-body').textContent, /暂无反应/);
+      assert.match(f.byId('toasts').textContent, /读取失败/);
+      assert.equal(f.byId('toasts').querySelector('[role="status"]'), null);
+      assert.equal(f.calls.filter(call => call.endpoint === '/archives' && call.method === 'GET').length, beforeGets);
+      assert.deepEqual(f.errors, []);
+    } finally { f.dom.window.close(); }
+  });
+
   domTest('archive delete sends one revision-guarded target, prevents duplicates/poll writes and waits for GET verification', async () => {
     const f = fixture({ hash: '#archives' });
     let releaseDelete, releaseCheck;
