@@ -2,9 +2,23 @@
 // Real DOM interactions share the authenticated, offline-only API fixture.
 module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
   const response = body => new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
-  const archive = (index = 0, extra = {}) => ({ job_id: 'same-message', index, title: `作品 ${index}`, author: '作者', directory: `/fixture/library/work-${index}`, deletable: true, deletion_revision: 'a'.repeat(64), ...extra });
+  const archive = (index = 0, extra = {}) => {
+    const title = extra.title || `作品 ${index}`;
+    const author = extra.author || '作者';
+    const plot = extra.plot || '';
+    const archiveId = `arc_${Number(index).toString(16).padStart(64, '0')}`;
+    return {
+      archive_id: archiveId, plugin_id: 'emby', plugin_version: 1, plugin_data: { schema_version: 1,
+        card: { kind: 'emby', title, author, plot }, compatibility: { title, author, plot } },
+      job_id: 'same-message', index, title, author, directory: `/fixture/library/work-${index}`,
+      deletable: true, deletion_revision: 'a'.repeat(64), ...extra,
+    };
+  };
   const deleteButtons = f => [...f.byId('archives-list').querySelectorAll('button')].filter(node => node.textContent.includes('删除记录及本地整理文件'));
   const deletes = f => f.calls.filter(call => call.method === 'DELETE');
+  const archiveId = index => `arc_${Number(index).toString(16).padStart(64, '0')}`;
+  const deleteEndpoint = index => `/archive-items/${archiveId(index)}`;
+  const actionEndpoint = (index, action) => `/archive-items/${archiveId(index)}/actions/${action}`;
   const file = (id, extra = {}) => ({ id: `file-${id}`, message_id: id, filename: `${id}.mp4`, status: 'downloading', downloaded: null, total_size: null, download_progress: null, ...extra });
   const group = (id = 'album:stable', extra = {}) => ({ id, chat_id: -10077, chat_title: '测试频道', message_id: 41, message_ids: [41, 42], media_group_id: 'album-reliable', files: [file(41), file(42, { downloaded: 512, total_size: 1024, download_progress: 50 })], jobs: [], job_ids: [], file_count: 2, status: 'running', progress: 100, step: 'metadata_refresh', downloaded: null, total_size: null, download_progress: null, download_speed: null, errors: [], ...extra });
   const toggle = (f, area = 'jobs-list') => f.byId(area).querySelector('.group-toggle');
@@ -23,7 +37,7 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       let prompt;
       f.win.confirm = text => { prompt = text; return false; };
       buttons[0].click(); await tick();
-      assert.match(prompt, /作品 0/); assert.match(prompt, /\/fixture\/library\/work-0/);
+      assert.match(prompt, new RegExp(archiveId(0))); assert.match(prompt, /\/fixture\/library\/work-0/);
       assert.match(prompt, /仅|只/); assert.match(prompt, /兄弟|其他作品/); assert.match(prompt, /原.*缓存/); assert.match(prompt, /Telegram/);
       assert.equal(deletes(f).length, 0);
       [...f.byId('archives-list').querySelectorAll('button')].find(node => node.textContent.includes('作品详情')).click();
@@ -55,13 +69,15 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       assert.doesNotMatch(emptyRow.textContent, /暂无|尚未记录|反应数量/);
       assert.equal(emptyRow.lastElementChild.getAttribute('aria-label'), '刷新反应数量');
       const beforeGets = f.calls.filter(call => call.endpoint === '/archives' && call.method === 'GET').length;
-      f.server.overrides.set('POST /archives/same-message/0/reactions', async () => {
+      f.server.overrides.set(`POST ${actionEndpoint(0, 'refresh_reactions')}`, async () => {
         await new Promise(resolve => { release = resolve; });
-        return response({ job_id: 'same-message', index: 0,
+        const updated = f.server.archives.find(item => item.archive_id === archiveId(0));
+        Object.assign(updated, {
           source_chat_title: '归档来源群组', source_chat_id: -10077, source_message_id: 42,
           source_message_url: 'https://t.me/source_group/42',
           reaction_counts: [{ emoji: '❤️', count: 9 }],
           reaction_counts_checked_at: '2026-12-02T05:01:00+00:00' });
+        return response({ archive: { ...updated }, archive_entry: { ...updated } });
       });
       const refresh = row.lastElementChild; refresh.click();
       await waitFor(() => !!release);
@@ -69,12 +85,12 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       await f.poll();
       assert.equal(f.calls.filter(call => call.endpoint === '/archives' && call.method === 'GET').length, beforeGets);
       release(); await waitFor(() => f.byId('archives-list').querySelector('.archive-reaction-row')?.textContent.includes('❤️ 9'));
-      assert.equal(f.calls.filter(call => call.endpoint === '/archives' && call.method === 'GET').length, beforeGets);
-      const request = f.calls.find(call => call.endpoint === '/archives/same-message/0/reactions');
+      await waitFor(() => f.calls.some(call => call.endpoint === '/archives' && call.method === 'GET' && call.query.limit === '1000'));
+      const request = f.calls.find(call => call.endpoint === actionEndpoint(0, 'refresh_reactions'));
       assert.equal(request.method, 'POST'); assert.deepEqual(request.body, {});
       assert.equal(request.options.headers['X-CSRF-Token'], 'fixture-csrf');
       assert.equal(request.options.credentials, 'same-origin');
-      assert.match(f.byId('toasts').textContent, /已读取并保存/);
+      assert.match(f.byId('toasts').textContent, /读回确认/);
 
       [...f.byId('archives-list').querySelectorAll('button')].find(node => node.textContent.includes('作品详情')).click();
       const details = f.byId('detail-body');
@@ -95,9 +111,9 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
         source_chat_title: '来源频道', source_message_url: 'javascript:alert(1)' })];
       await waitFor(() => f.byId('archives-list').querySelector('.archive-reaction-row'));
       const beforeGets = f.calls.filter(call => call.endpoint === '/archives' && call.method === 'GET').length;
-      f.server.overrides.set('POST /archives/same-message/0/reactions', async () =>
+      f.server.overrides.set(`POST ${actionEndpoint(0, 'refresh_reactions')}`, async () =>
         new Response('{"error":"读取失败"}', { status: 503, headers: { 'Content-Type': 'application/json' } }));
-      f.byId('archives-list').querySelector('.archive-reaction-refresh').click();
+      f.byId('archives-list').querySelector('[aria-label="刷新反应数量"]').click();
       await waitFor(() => !!f.byId('toasts').querySelector('[role="alert"]'));
       const row = f.byId('archives-list').querySelector('.archive-reaction-row');
       assert.match(row.textContent, /👍 5/);
@@ -118,7 +134,7 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
     try {
       f.server.archives = [archive(), archive(1)];
       await waitFor(() => deleteButtons(f).length === 2);
-      f.server.overrides.set('DELETE /archives/same-message/0', async () => {
+      f.server.overrides.set(`DELETE ${deleteEndpoint(0)}`, async () => {
         await new Promise(resolve => { releaseDelete = resolve; });
         f.server.archives = f.server.archives.filter(item => item.index !== 0);
         f.server.overrides.set('GET /archives', async () => { await new Promise(resolve => { releaseCheck = resolve; }); return response({ archives: f.server.archives, total: 1 }); });
@@ -158,7 +174,7 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       assert.match(f.byId('archives-pagination').textContent, /共 24 条.*当前 1–24/);
       assert.equal(f.byId('archives-pagination').querySelector('button').disabled, true);
       assert.equal(f.server.archives.length, 24);
-      assert.equal(deletes(f)[0].endpoint, '/archives/same-message/24'); assert.deepEqual(f.errors, []);
+      assert.equal(deletes(f)[0].endpoint, deleteEndpoint(24)); assert.deepEqual(f.errors, []);
     } finally { f.dom.window.close(); }
   });
 
@@ -168,7 +184,7 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       try {
         f.server.archives = [archive(), archive(1)];
         await waitFor(() => deleteButtons(f).length === 2);
-        f.server.overrides.set('DELETE /archives/same-message/0', async () => {
+        f.server.overrides.set(`DELETE ${deleteEndpoint(0)}`, async () => {
           if (removed) f.server.archives.shift();
           throw new f.win.DOMException('network timeout', 'AbortError');
         });
@@ -189,7 +205,7 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       try {
         f.server.archives = [archive()];
         await waitFor(() => deleteButtons(f).length === 1);
-        f.server.overrides.set('DELETE /archives/same-message/0', async () => {
+        f.server.overrides.set(`DELETE ${deleteEndpoint(0)}`, async () => {
           if (outcome === 'get-fails') f.server.overrides.set('GET /archives', async () => new Response('{"error":"readback unavailable"}', { status: 503 }));
           return outcome === 'conflict' ? new Response('{"error":"版本冲突，请刷新"}', { status: 409 }) : response({ deleted: true });
         });
@@ -303,7 +319,7 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       f.byId('detail-body').querySelector('.archive-delete').click();
       await waitFor(() => f.byId('toasts').textContent.includes('已删除'));
       assert.equal(f.byId('detail-dialog').open, false);
-      assert.equal(deletes(f)[0].endpoint, '/archives/same-message/7');
+      assert.equal(deletes(f)[0].endpoint, deleteEndpoint(7));
       assert.match(f.byId('archive-summary').textContent, /共 0 部/);
       assert.match(f.byId('archives-list').textContent, /作品库还是空的/);
       assert.ok([...f.byId('archives-pagination').querySelectorAll('button')].every(node => node.disabled));
@@ -317,7 +333,7 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       try {
         f.server.archives = Array.from({ length: 1001 }, (_, index) => archive(index));
         await waitFor(() => deleteButtons(f).length === 24);
-        f.server.overrides.set('DELETE /archives/same-message/0', async () => {
+        f.server.overrides.set(`DELETE ${deleteEndpoint(0)}`, async () => {
           if (outcome === 'moved') f.server.archives.push(f.server.archives.shift());
           else f.server.overrides.set('GET /archives', async call => response(Number(call.query.offset) === 0 ? { archives: f.server.archives.slice(1, 1001), total: 1001 } : { archives: [f.server.archives[1]], total: outcome === 'total-changed' ? 1002 : 1001 }));
           return response({ deleted: true });
@@ -335,7 +351,7 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
     try {
       f.server.archives = [archive(), archive(1)];
       await waitFor(() => deleteButtons(f).length === 2);
-      f.server.overrides.set('DELETE /archives/same-message/0', async () => {
+      f.server.overrides.set(`DELETE ${deleteEndpoint(0)}`, async () => {
         await new Promise(resolve => { release = resolve; });
         f.server.archives.shift(); return response({ deleted: true });
       });

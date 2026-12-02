@@ -16,6 +16,30 @@ from organizer_control.errors import ConflictError, NotFoundError, ValidationErr
 from organizer_control.service import ManagementService
 
 
+ARCHIVE_PLUGIN = '''
+def parse(message, options):
+    title = message["caption"].splitlines()[0]
+    return {"metadata": {"title": title, "author": "测试作者", "plot": "测试简介"}}
+
+def plan(message, parsed, options):
+    return {"items": [
+        {"key": "work-1", "title": parsed["metadata"]["title"], "author": parsed["metadata"]["author"],
+         "plot": parsed["metadata"]["plot"], "directory": "Test Library/work-1",
+         "metadata": {"rating": "PG", "test_fixture": True},
+         "files": [{"path": "movie.mp4", "media_id": message["media"][0]["id"], "role": "video"},
+                   {"path": "poster.jpg", "media_id": message["media"][2]["id"], "role": "poster"},
+                   {"path": "description.txt", "text": message["caption"], "role": "text"},
+                   {"path": "message.json", "text": "{}", "role": "text"}]},
+        {"key": "work-2", "title": "Sibling", "author": "测试作者", "plot": "测试简介",
+         "directory": "Test Library/work-2", "metadata": {"rating": "PG"},
+         "files": [{"path": "movie.mp4", "media_id": message["media"][1]["id"], "role": "video"},
+                   {"path": "poster.jpg", "media_id": message["media"][2]["id"], "role": "poster"},
+                   {"path": "description.txt", "text": message["caption"], "role": "text"},
+                   {"path": "message.json", "text": "{}", "role": "text"}]},
+    ]}
+'''
+
+
 class ArchiveDeletionServiceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='organizer-delete-service-')
@@ -25,6 +49,14 @@ class ArchiveDeletionServiceTests(unittest.TestCase):
         self.config = ConfigStore(self.root / 'config.yaml')
         self.jobs = JobStore(self.root / 'jobs.sqlite3')
         self.engine = OrganizerEngine(self.root / 'engine-state')
+        # A private production package may seed its optional editable default.
+        # This isolated fixture explicitly installs its own deterministic rule.
+        if any(plugin['id'] == 'emby' for plugin in self.engine.plugins.list()):
+            current = self.engine.plugins.get('emby')
+            self.engine.plugins.update('emby', ARCHIVE_PLUGIN,
+                                       expected_version=current['version'])
+        else:
+            self.engine.plugins.create('emby', 'Isolated Emby fixture', 'emby.py', ARCHIVE_PLUGIN)
         self.service = ManagementService(self.config, self.engine, self.jobs, state_dir=self.root / 'control-state')
         self.message = {'chat_id': 7, 'message_id': 42, 'media_group_id': 'album',
                         'caption': '作品\n社区作者： #作者\n正文', 'media': [

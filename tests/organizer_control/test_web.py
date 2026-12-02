@@ -102,23 +102,68 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(201, response.status_code, response.get_json())
         return response.get_json()['plugin']
 
-    def test_archive_provider_assets_are_served_locally_before_the_host_app(self):
+    def test_package_assets_load_after_authenticated_bootstrap_and_are_manifest_allowlisted(self):
         page = self.client.get('/')
         self.assertEqual(200, page.status_code)
         html = page.get_data(as_text=True)
         registry = html.index('archive-card-registry.js')
-        provider = html.index('plugins/emby/archive-card.js')
         app = html.index('/static/organizer/app.js')
-        self.assertLess(registry, provider)
-        self.assertLess(provider, app)
-        for path in (
-            '/static/organizer/archive-card-registry.js',
-            '/static/organizer/plugins/emby/archive-card.js',
-            '/static/organizer/plugins/emby/archive-card.css',
-        ):
+        self.assertLess(registry, app)
+        self.assertNotIn('plugins/emby', html)
+        for path in ('/static/organizer/archive-card-registry.js', '/static/organizer/app.js'):
             response = self.client.get(path)
             self.assertEqual(200, response.status_code, path)
             self.assertNotIn(b'<html', response.data.lower())
+        self.assertEqual(401, self.client.get('/api/organizer/plugin-packages').status_code)
+        self.login()
+        packages = self.client.get('/api/organizer/plugin-packages').get_json()['packages']
+        emby = next(item for item in packages if item['id'] == 'emby')
+        self.assertEqual(2, len(emby['assets']['scripts']))
+        self.assertEqual(1, len(emby['assets']['styles']))
+        for path in [*emby['assets']['scripts'], *emby['assets']['styles']]:
+            response = self.client.get(path)
+            self.assertEqual(200, response.status_code, path)
+            self.assertIn(response.mimetype, ('text/javascript', 'text/css'))
+            self.assertNotIn(b'<html', response.data.lower())
+        for private in ('provider.py', 'defaults/options.json', 'schemas/options.py', 'schemas/archive.py'):
+            response = self.client.get('/api/organizer/plugin-packages/emby/assets/' + private)
+            self.assertEqual(404, response.status_code, private)
+        anonymous = self.app.test_client()
+        self.assertEqual(401, anonymous.get('/api/organizer/plugin-packages/emby/assets/editor/editor.js').status_code)
+
+    def test_plugin_package_settings_roundtrip_revision_guard_and_auth(self):
+        self.assertEqual(401, self.client.get('/api/organizer/plugin-packages/emby/settings').status_code)
+        self.login()
+        before = self.client.get('/api/organizer/plugin-packages/emby/settings').get_json()
+        self.assertEqual('emby', before['plugin_id'])
+        self.assertEqual({'rating': ''}, before['options'])
+        saved = self.write('PUT', '/plugin-packages/emby/settings', {
+            'options': {'rating': 'TV-PG'}, 'revision': before['revision']})
+        self.assertEqual(200, saved.status_code, saved.get_json())
+        self.assertEqual({'rating': 'TV-PG'}, saved.get_json()['options'])
+        readback = self.client.get('/api/organizer/plugin-packages/emby/settings').get_json()
+        self.assertEqual(saved.get_json(), readback)
+        conflict = self.write('PUT', '/plugin-packages/emby/settings', {
+            'options': {'rating': 'G'}, 'revision': before['revision']})
+        self.assertEqual(409, conflict.status_code)
+        self.assertEqual(400, self.write('PUT', '/plugin-packages/emby/settings', {'options': []}).status_code)
+
+    def test_generic_archive_action_and_delete_dispatch_by_stable_id(self):
+        self.login()
+        archive_id = 'arc_' + 'a' * 64
+        entry = {'archive_id': archive_id, 'plugin_data': {'schema_version': 1}}
+        with mock.patch.object(self.service, 'archive_action', return_value={'archive': entry, 'archive_entry': entry}) as action:
+            response = self.write('POST', f'/archive-items/{archive_id}/actions/refresh_reactions', {})
+            self.assertEqual(200, response.status_code, response.get_json())
+            action.assert_called_once_with(archive_id, 'refresh_reactions', {})
+        with mock.patch.object(self.service, 'delete_archive_item', return_value={'deleted': True, 'archive_id': archive_id}) as delete:
+            response = self.write('DELETE', f'/archive-items/{archive_id}', {'delete_files': True, 'expected_revision': 'a' * 64})
+            self.assertEqual(200, response.status_code, response.get_json())
+            delete.assert_called_once_with(archive_id, {'delete_files': True, 'expected_revision': 'a' * 64})
+        anonymous = self.app.test_client()
+        self.assertEqual(401, anonymous.post(f'/api/organizer/archive-items/{archive_id}/actions/refresh_reactions', json={}).status_code)
+        self.assertEqual(403, self.client.post(f'/api/organizer/archive-items/{archive_id}/actions/refresh_reactions', json={}).status_code)
+        self.assertEqual(403, self.client.post(f'/api/organizer/archive-items/{archive_id}/actions/refresh_reactions', json={}, headers={'X-CSRF-Token': 'wrong'}).status_code)
 
     def test_jobs_message_grouping_happens_before_pagination_and_flat_contract_stays(self):
         # Two attempts for one message must remain together, including a failed

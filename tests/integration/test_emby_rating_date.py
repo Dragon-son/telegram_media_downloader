@@ -14,7 +14,8 @@ import pytest
 
 from module.organizer_web import create_app
 from organizer import OrganizerEngine
-from organizer_control.config import ConfigStore, RATING_OPTIONS
+from organizer_control.config import ConfigStore
+from plugins.emby.schemas.options import RATING_OPTIONS
 from organizer_control.jobs import JobStore
 from organizer_control.runtime import TelegramRuntime
 from organizer_control.service import ManagementService
@@ -152,6 +153,7 @@ class RatingHarness:
         for call in calls:
             options = call.args[-1]
             assert options['rating'] == rating
+            assert type(options['rating']) is str
             assert options['plugin_version'] == version
             assert options['expected_media_count'] == 2
             assert options['expected_media_ids'] == ['10', '11']
@@ -355,6 +357,7 @@ def test_pre_feature_jobs_without_rating_never_inherit_current_channel(harness, 
         # Model an already-persisted pre-feature job; mutate only this temp DB.
         snapshot = dict(queued['snapshot'])
         snapshot.pop('rating')
+        snapshot.pop('plugin_options')  # Neither representation existed before this feature.
         with h.jobs._connection() as conn:
             conn.execute('UPDATE jobs SET snapshot=? WHERE id=?', (json.dumps(snapshot), queued['id']))
         await h.restart()
@@ -365,6 +368,36 @@ def test_pre_feature_jobs_without_rating_never_inherit_current_channel(harness, 
             assert await h.runtime.process_pending_once()
         h.assert_archive(queued['id'], '')
         h.assert_engine_options('')
+        await h.runtime.stop()
+
+    asyncio.run(scenario())
+
+
+def test_parse_failure_snapshot_keeps_first_options_after_channel_edit(harness):
+    import asyncio
+
+    async def scenario():
+        h = harness
+        h.create_channel('PG-13')
+        preview = h.engine.preview._mock_wraps
+
+        def changed_after_parse(*args):
+            preview(*args)  # Exercise the real restricted worker first.
+            h.edit_channel(rating='TV-MA')
+            raise ValueError('synthetic post-parse failure')
+
+        h.engine.preview.side_effect = changed_after_parse
+        failed = await h.runtime.submit_message(CHAT_ID, h.group[0])
+        assert failed['status'] == 'failed'
+        assert failed['step'] == 'parse_failed'
+        assert h.job(failed['id'])['snapshot']['plugin_options'] == {'rating': 'PG-13'}
+        h.assert_engine_options('PG-13', organized=False)
+        response = h.request('POST', '/jobs/' + failed['id'] + '/retry', {})
+        assert response.status_code == 202, response.get_json()
+        await h.restart()
+        assert await h.runtime.process_pending_once()
+        h.assert_archive(failed['id'], 'PG-13')
+        h.assert_engine_options('PG-13')
         await h.runtime.stop()
 
     asyncio.run(scenario())

@@ -9,10 +9,11 @@ const path = require('node:path');
 const root = path.resolve(__dirname, '../..');
 const script = fs.readFileSync(path.join(root, 'module/static/organizer/app.js'), 'utf8');
 const archiveRegistryScript = fs.readFileSync(path.join(root, 'module/static/organizer/archive-card-registry.js'), 'utf8');
-const embyArchiveCardScript = fs.readFileSync(path.join(root, 'module/static/organizer/plugins/emby/archive-card.js'), 'utf8');
+const embyArchiveCardScript = fs.readFileSync(path.join(root, 'plugins/emby/archive-card/archive-card.js'), 'utf8');
+const embyPackageEditorScript = fs.readFileSync(path.join(root, 'plugins/emby/editor/editor.js'), 'utf8');
 const html = fs.readFileSync(path.join(root, 'module/templates/organizer.html'), 'utf8');
 const css = fs.readFileSync(path.join(root, 'module/static/organizer/style.css'), 'utf8');
-const embyArchiveCardCss = fs.readFileSync(path.join(root, 'module/static/organizer/plugins/emby/archive-card.css'), 'utf8');
+const embyArchiveCardCss = fs.readFileSync(path.join(root, 'plugins/emby/archive-card/archive-card.css'), 'utf8');
 const core = require(path.join(root, 'module/static/organizer/app.js'));
 const { JSDOM } = require('jsdom');
 const domTest = (name, fn) => test(name, fn);
@@ -28,8 +29,8 @@ test('local assets, seven real routes, tokens and no HTML injection sinks', () =
   assert.match(script, /X-CSRF-Token/);
   assert.match(script, /visibilitychange/);
   assert.match(html, /archive-card-registry\.js/);
-  assert.match(html, /plugins\/emby\/archive-card\.js/);
-  assert.match(html, /plugins\/emby\/archive-card\.css/);
+  assert.doesNotMatch(html, /plugins\/emby|Emby 评级/);
+  assert.doesNotMatch(script, /RATINGS|channel-rating|plugins\/emby|reaction_counts|reaction_counts_checked_at|Emby/);
   assert.match(html, /重启程序并应用设置/);
   assert.match(html, /只重启当前 Python 程序/);
   assert.doesNotMatch(html, /Compose 配置启用了容器自动重启|手动重启隔离实例/);
@@ -37,8 +38,9 @@ test('local assets, seven real routes, tokens and no HTML injection sinks', () =
   assert.doesNotMatch(css, /\.archive-card\s*\{|\.archive-reaction-row/);
   assert.match(embyArchiveCardCss, /\.emby-archive-card/);
   assert.match(embyArchiveCardCss, /\.emby-archive-reaction-row/);
-  assert.match(embyArchiveCardCss, /\.archive-reaction-refresh/);
+  assert.match(embyArchiveCardCss, /\.emby-archive-reaction-refresh/);
   assert.match(embyArchiveCardScript, /registry\.register\('emby'/);
+  assert.match(embyPackageEditorScript, /保存包设置/);
   assert.doesNotMatch(embyArchiveCardScript, /\.innerHTML\s*=|insertAdjacentHTML|document\.write\s*\(/);
   assert.doesNotMatch(css, /#333\b/i);
   assert.match(css, /:focus-visible/);
@@ -132,9 +134,29 @@ function merge(target, patch) {
     } else target[key] = value;
   }
 }
-function fixture({ authenticated = true, setup = false, hash = '#overview', offline = false, archivePlugin = 'emby', archiveSchema = 1, registerArchiveProvider = null } = {}) {
+function fixture({ authenticated = true, setup = false, hash = '#overview', offline = false, archivePlugin = 'emby', archiveSchema = 1, registerArchiveProvider = null, packageDescriptors = null, packageApiFailure = false, missingAsset = false, deferPackages = false } = {}) {
   const dom = new JSDOM(html, { url: `https://fixture.invalid/${hash}`, runScripts: 'outside-only', pretendToBeVisual: true });
   const win = dom.window;
+  const embyManifest = JSON.parse(fs.readFileSync(path.join(root, 'plugins/emby/manifest.json'), 'utf8'));
+  embyManifest.assets.scripts = embyManifest.assets.scripts.map(asset => `/api/organizer/plugin-packages/emby/assets/${asset}`);
+  embyManifest.assets.styles = embyManifest.assets.styles.map(asset => `/api/organizer/plugin-packages/emby/assets/${asset}`);
+  const defaultPackages = [embyManifest];
+  if (archivePlugin && archivePlugin !== 'emby') defaultPackages.push({ id: archivePlugin, name: archivePlugin, api_version: 1, schema_version: 1, assets: { scripts: [], styles: [] }, channel_fields: [] });
+  const packages = packageDescriptors || defaultPackages;
+  const archiveId = `arc_${'a'.repeat(64)}`;
+  const archive = {
+    archive_id: archiveId, job_id: 'job-stable', index: 0, plugin_id: archivePlugin, plugin_version: 3,
+    plugin_data: { schema_version: archiveSchema, card: { kind: 'emby', title: '<svg onload=alert(1)>标题', author: '<b>作者</b>', plot: '简介\\n第二行' }, compatibility: { title: '<svg onload=alert(1)>标题', author: '<b>作者</b>', plot: '简介\\n第二行', poster_url: 'https://evil.invalid/poster.jpg' }, view_label: '插件数据卡片名', layout: { kind: 'wide' } },
+    title: '兼容标题', author: '兼容作者', plot: '兼容简介', directory: '/fixture/library/work', poster_url: 'https://evil.invalid/poster.jpg',
+    source_chat_title: '测试来源', source_chat_id: -100123456, source_message_id: 42, source_message_url: 'https://t.me/source_channel/42',
+    reaction_counts: [{ emoji: '👍', count: 4 }], reaction_counts_checked_at: '2026-12-02T05:00:00+00:00',
+    deletable: true, deletion_revision: 'd'.repeat(64), deletion_reason: '', plugin_actions_supported: true,
+  };
+  const assetSources = new Map([
+    ['/api/organizer/plugin-packages/emby/assets/archive-card/archive-card.js', embyArchiveCardScript],
+    ['/api/organizer/plugin-packages/emby/assets/editor/editor.js', embyPackageEditorScript],
+  ]);
+  const defaultOptionValues = JSON.parse(fs.readFileSync(path.join(root, 'plugins/emby/defaults/options.json'), 'utf8'));
   const calls = [], polls = new Map(), errors = [], confirmMessages = [];
   let fakeTimer = 100000, hidden = false;
   const realSetTimeout = win.setTimeout.bind(win), realClearTimeout = win.clearTimeout.bind(win);
@@ -151,12 +173,25 @@ function fixture({ authenticated = true, setup = false, hash = '#overview', offl
   const server = {
     authenticated, setup, csrf: 'fixture-csrf', offline, downloadsState: 'continue', processInstanceId: 'process-1', restarting: false, restartRequested: false, restartRequests: 0,
     channels: [{ id: 'channel-stable', chat_id: -100123456, title: '<img src=x onerror=alert(1)>来源', enabled: true, listen: true, organizer: '', authors: [], output_dir: '', download_filter: '', media_types: [] }],
-    plugins: [plugin], jobs: [{ id: 'job-stable', title: '<script>bad()</script>任务', status: 'failed', kind: 'message', error: '磁盘不可写', progress: 25, step: 'organizing', updated_at: '2026-01-01T00:00:00Z' }],
+    plugins: [plugin, ...packages.filter(descriptor => descriptor.id !== 'emby').map(descriptor => ({ id: descriptor.id, name: descriptor.name, filename: `${descriptor.id}.py`, version: 1 }))], jobs: [{ id: 'job-stable', title: '<script>bad()</script>任务', status: 'failed', kind: 'message', error: '磁盘不可写', progress: 25, step: 'organizing', updated_at: '2026-01-01T00:00:00Z' }],
     events: [{ time: '2026-01-01T00:00:00Z', level: 'INFO', message: '<img src=x onerror=alert(1)>事件' }],
-    archives: [{ job_id: 'job-stable', index: 0, plugin_id: archivePlugin, plugin_version: 3, plugin_data: { schema_version: archiveSchema, view_label: '插件数据卡片名', layout: { kind: 'wide' } }, title: '<svg onload=alert(1)>标题', author: '<b>作者</b>', plot: '简介\n第二行', directory: '/fixture/library/work', poster_url: 'https://evil.invalid/poster.jpg', source_chat_title: '测试来源', source_chat_id: -100123456, source_message_id: 42, source_message_url: 'https://t.me/source_channel/42', reaction_counts: [{ emoji: '👍', count: 4 }], reaction_counts_checked_at: '2026-12-02T05:00:00+00:00' }],
+    archives: [archive],
+    packageDescriptors: packages,
+    packageSettings: { emby: { options: { ...defaultOptionValues }, revision: 'package-rev-1' } },
     settings: { api_id: 12345, api_hash: '********', save_path: '/fixture/downloads', max_download_task: 3, proxy: { enabled: true, hostname: 'localhost', password: '********' }, media_types: ['video', 'photo'], custom: { unknown: 5, nested_token: '********' } }, revision: 'rev-1',
     overrides: new Map(), jobGroups: null, messageGroups: null, downloads: [], cancelResponses: new Map(),
   };
+  let releasePackageGate;
+  const packageGate = new Promise(resolve => { releasePackageGate = resolve; });
+  if (packageApiFailure) server.overrides.set('GET /plugin-packages', async () => new Response('{"error":"package catalog unavailable"}', { status: 503 }));
+  if (deferPackages) server.overrides.set('GET /plugin-packages', async () => {
+    await packageGate;
+    return new Response(JSON.stringify({ packages: server.packageDescriptors }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  });
+  if (missingAsset) {
+    const descriptor = server.packageDescriptors.find(item => item.id === 'emby');
+    descriptor.assets.scripts[0] = '/api/organizer/plugin-packages/emby/assets/archive-card/missing.js';
+  }
   const runtime = () => ({ connected: !server.offline, mode: server.offline ? 'offline' : 'telegram', listening: !server.offline });
   const settingsBody = () => ({ settings: server.settings, configured_secrets: ['api_hash', 'proxy.password', 'custom.nested_token'], revision: server.revision, restart_required_fields: ['api_hash', 'proxy', 'max_download_task'] });
   win.fetch = async (url, options = {}) => {
@@ -167,6 +202,16 @@ function fixture({ authenticated = true, setup = false, hash = '#overview', offl
     if (server.overrides.has(`${method} ${endpoint}`)) return server.overrides.get(`${method} ${endpoint}`)(call);
     let data, responseStatus = 200;
     if (endpoint === '/status') data = { authenticated: server.authenticated, setup_required: server.setup, csrf_token: server.csrf, runtime: runtime(), stats: {}, download_state: server.offline ? 'offline' : server.downloadsState, process_instance_id: server.processInstanceId, restarting: server.restarting };
+    else if (endpoint === '/plugin-packages' && method === 'GET') data = { packages: server.packageDescriptors };
+    else if (/^\/plugin-packages\/[^/]+\/settings$/.test(endpoint)) {
+      const id = endpoint.split('/')[2], current = server.packageSettings[id];
+      if (!current) return new Response(JSON.stringify({ error: 'package settings not found' }), { status: 404, headers: { 'Content-Type': 'application/json' } });
+      if (method === 'PUT') {
+        if (body.revision !== current.revision) return new Response(JSON.stringify({ error: 'version conflict' }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+        current.options = body.options; current.revision = `package-rev-${Number(current.revision.split('-').at(-1)) + 1}`;
+      }
+      data = { plugin_id: id, options: current.options, revision: current.revision };
+    }
     else if (endpoint === '/auth/login' || endpoint === '/auth/setup') { server.authenticated = true; server.setup = false; data = { authenticated: true }; }
     else if (endpoint === '/auth/logout') { server.authenticated = false; data = { authenticated: false }; }
     else if (endpoint === '/restart' && method === 'POST') {
@@ -215,10 +260,17 @@ function fixture({ authenticated = true, setup = false, hash = '#overview', offl
       const offset = Number(address.searchParams.get('offset') || 0), limit = Number(address.searchParams.get('limit') || 24);
       data = { archives: server.archives.slice(offset, offset + limit), total: server.archives.length };
     }
-    else if (/^\/archives\/[^/]+\/\d+$/.test(endpoint) && method === 'DELETE') {
-      const [, , jobId, index] = endpoint.split('/');
-      server.archives = server.archives.filter(item => String(item.job_id) !== jobId || item.index !== Number(index));
-      data = { deleted: true, job_id: jobId, index: Number(index) };
+    else if (/^\/archive-items\/[^/]+\/actions\/[A-Za-z][A-Za-z0-9_-]*$/.test(endpoint) && method === 'POST') {
+      const [, , archiveKey, , action] = endpoint.split('/');
+      const item = server.archives.find(value => value.archive_id === archiveKey);
+      if (!item) return new Response(JSON.stringify({ error: 'not found' }), { status: 404, headers: { 'Content-Type': 'application/json' } });
+      if (action === 'refresh_reactions') item.reaction_counts = [{ emoji: '👍', count: 5 }];
+      data = { archive: { ...item }, archive_entry: { ...item }, reaction_counts: item.reaction_counts };
+    }
+    else if (/^\/archive-items\/[^/]+$/.test(endpoint) && method === 'DELETE') {
+      const id = endpoint.split('/')[2];
+      server.archives = server.archives.filter(item => item.archive_id !== id);
+      data = { deleted: true, archive_id: id };
     }
     else if (endpoint === '/events') data = { events: server.events };
     else if (endpoint === '/settings') {
@@ -228,8 +280,25 @@ function fixture({ authenticated = true, setup = false, hash = '#overview', offl
     else throw new Error(`unhandled fixture ${method} ${endpoint}`);
     return new Response(JSON.stringify(data), { status: responseStatus, headers: { 'Content-Type': 'application/json' } });
   };
+  const originalHeadAppend = win.document.head.append.bind(win.document.head);
+  win.document.head.append = (...nodes) => {
+    originalHeadAppend(...nodes);
+    for (const node of nodes) {
+      if (node.tagName !== 'SCRIPT' && !(node.tagName === 'LINK' && node.rel === 'stylesheet')) continue;
+      Promise.resolve().then(() => {
+        const pathname = new URL(node.src || node.href, win.location.origin).pathname;
+        if (node.tagName === 'SCRIPT') {
+          const source = assetSources.get(pathname);
+          if (!source) { node.dispatchEvent(new win.Event('error')); return; }
+          try { win.eval(source); node.dispatchEvent(new win.Event('load')); }
+          catch (error) { errors.push(error); node.dispatchEvent(new win.Event('error')); }
+        } else if (pathname.endsWith('/archive-card/archive-card.css')) {
+          node.dispatchEvent(new win.Event('load'));
+        } else node.dispatchEvent(new win.Event('error'));
+      });
+    }
+  };
   win.eval(archiveRegistryScript);
-  win.eval(embyArchiveCardScript);
   if (registerArchiveProvider) registerArchiveProvider(win);
   win.eval(script);
   const byId = id => win.document.getElementById(id);
@@ -238,7 +307,7 @@ function fixture({ authenticated = true, setup = false, hash = '#overview', offl
   const route = async name => { win.location.hash = name; await waitFor(() => byId(`page-${name}`).hidden === false); await tick(); };
   const poll = async () => { const entry = [...polls.entries()][0]; assert.ok(entry, 'poll scheduled'); polls.delete(entry[0]); await entry[1](); await tick(); };
   const visibility = value => { hidden = value; win.document.dispatchEvent(new win.Event('visibilitychange')); };
-  return { dom, win, server, calls, polls, errors, confirmMessages, byId, input, submit, route, poll, visibility };
+  return { dom, win, server, calls, polls, errors, confirmMessages, byId, input, submit, route, poll, visibility, releasePackages: releasePackageGate };
 }
 async function tick() { await new Promise(resolve => setTimeout(resolve, 15)); }
 async function waitFor(predicate) {
@@ -297,6 +366,10 @@ domTest('Emby owns archive card and detail rendering while shared actions remain
     assert.ok(refresh.parentElement.classList.contains('emby-archive-reaction-row'));
     assert.equal(refresh.parentElement.nextElementSibling.classList.contains('archive-delete-controls'), true);
     assert.equal(card.querySelector('img'), null, 'untrusted poster URL must not render');
+    refresh.click();
+    await waitFor(() => f.server.archives[0].reaction_counts[0].count === 5);
+    await waitFor(() => f.byId('archives-list').querySelector('.archive-reaction-values').textContent === '👍 5');
+    assert.ok(f.calls.some(item => item.endpoint === `/archive-items/${f.server.archives[0].archive_id}/actions/refresh_reactions`));
     const detailButton = [...card.querySelectorAll('button')].find(node => node.textContent.includes('作品详情'));
     detailButton.click();
     await waitFor(() => f.byId('detail-dialog').open);
@@ -348,8 +421,111 @@ domTest('an Emby renderer fails closed on an unsupported saved card schema', asy
   try {
     await waitFor(() => f.byId('archives-list').querySelector('.archive-provider-fallback'));
     assert.equal(f.byId('archives-list').querySelector('.emby-archive-card'), null);
-    assert.match(f.byId('archives-list').textContent, /无法显示此记录/);
+    assert.match(f.byId('archives-list').textContent, /归档界面/);
     assert.ok(f.byId('archives-list').querySelector('.archive-delete'));
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('a second package adds channel fields and an archive renderer without host schema changes', async () => {
+  const notes = { id: 'notes', name: 'Notes', api_version: 1, schema_version: 1, assets: { scripts: [], styles: [] }, channel_fields: [
+    { key: 'collection', type: 'text', label: 'Collection label', default: 'unfiled' },
+  ] };
+  const f = fixture({ hash: '#channels', archivePlugin: 'notes', packageDescriptors: [notes], registerArchiveProvider(win) {
+    win.OrganizerArchiveCardPlugins.register('notes', {
+      renderCard(item, { ui, actions }) { const card = ui.el('article', 'notes-card'); card.append(ui.el('h3', '', item.plugin_data.view_label), actions.deleteControls(item)); return card; },
+      renderDetail(item, { ui }) { return { kicker: 'Notes', title: item.plugin_data.view_label, nodes: [ui.el('p', '', item.plugin_data.layout.kind)] }; },
+      searchText(item) { return item.plugin_data.view_label; },
+    });
+  } });
+  try {
+    await waitFor(() => f.byId('channels-list').querySelector('.task-card'));
+    f.byId('page-actions').querySelector('button').click();
+    await waitFor(() => f.byId('channel-dialog').open);
+    f.byId('channel-plugin').value = 'notes';
+    f.byId('channel-plugin').dispatchEvent(new f.win.Event('change', { bubbles: true }));
+    assert.equal(f.byId('channel-plugin-fields').querySelector('label').textContent, 'Collection label');
+    assert.equal(f.byId('channel-plugin-field-0').value, 'unfiled');
+    f.input('channel-chat', '-100777');
+    f.byId('channel-plugin-field-0').value = 'documentaries';
+    f.submit('channel-form');
+    await waitFor(() => !f.byId('channel-dialog').open);
+    const created = f.calls.find(item => item.method === 'POST' && item.endpoint === '/channels');
+    assert.equal(created.body.organizer, 'notes');
+    assert.deepEqual(created.body.plugin_options, { collection: 'documentaries' });
+    await f.route('archives');
+    await waitFor(() => f.byId('archives-list').querySelector('.notes-card'));
+    assert.match(f.byId('archives-list').textContent, /插件数据卡片名/);
+    f.input('archive-search', '插件数据卡片名');
+    assert.ok(f.byId('archives-list').querySelector('.notes-card'));
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('package editor displays actual defaults and revision-guards settings through readback', async () => {
+  const f = fixture({ hash: '#plugins' });
+  try {
+    await waitFor(() => !f.byId('plugin-package-editor').hidden && f.byId('plugin-package-editor').querySelector('textarea'));
+    const editor = f.byId('plugin-package-editor');
+    assert.match(editor.textContent, /Emby 包默认参数/);
+    assert.deepEqual(JSON.parse(editor.querySelector('textarea').value), { rating: '' });
+    editor.querySelector('textarea').value = JSON.stringify({ rating: 'TV-PG' });
+    editor.querySelector('textarea').dispatchEvent(new f.win.Event('input', { bubbles: true }));
+    assert.equal(f.byId('plugin-dirty').hidden, false);
+    editor.querySelector('button').click();
+    await waitFor(() => f.server.packageSettings.emby.options.rating === 'TV-PG' && f.server.packageSettings.emby.revision === 'package-rev-2');
+    await waitFor(() => f.calls.filter(item => item.endpoint === '/plugin-packages/emby/settings' && item.method === 'GET').length >= 2);
+    assert.deepEqual(JSON.parse(editor.querySelector('textarea').value), { rating: 'TV-PG' });
+    assert.ok(f.calls.some(item => item.endpoint === '/plugin-packages/emby/settings' && item.method === 'PUT' && item.body.revision === 'package-rev-1'));
+    assert.ok(f.calls.filter(item => item.endpoint === '/plugin-packages/emby/settings' && item.method === 'GET').length >= 2);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('package failures and missing assets degrade only owned cards; initial bootstrap waits for UI assets', async () => {
+  const failed = fixture({ hash: '#archives', packageApiFailure: true });
+  try {
+    await waitFor(() => failed.byId('archives-list').querySelector('.archive-provider-fallback'));
+    assert.match(failed.byId('archives-list').textContent, /没有可用的归档界面/);
+    assert.deepEqual(failed.errors, []);
+  } finally { failed.dom.window.close(); }
+  const asset = fixture({ hash: '#archives', missingAsset: true });
+  try {
+    await waitFor(() => asset.byId('archives-list').querySelector('.archive-provider-fallback'));
+    assert.match(asset.byId('archives-list').textContent, /脚本加载失败/);
+    assert.deepEqual(asset.errors, []);
+  } finally { asset.dom.window.close(); }
+  const loading = fixture({ hash: '#archives', deferPackages: true });
+  try {
+    await waitFor(() => loading.calls.some(item => item.endpoint === '/plugin-packages'));
+    await tick();
+    assert.equal(loading.byId('boot').hidden, false);
+    assert.equal(loading.byId('app').hidden, true);
+    loading.releasePackages();
+    await waitFor(() => loading.byId('archives-list').querySelector('.emby-archive-card'));
+    assert.equal(loading.byId('boot').hidden, true);
+  } finally { loading.dom.window.close(); }
+});
+
+domTest('unknown package and missing package descriptors render a safe non-provider fallback', async () => {
+  const f = fixture({ hash: '#archives', archivePlugin: 'missing', packageDescriptors: [] });
+  try {
+    await waitFor(() => f.byId('archives-list').querySelector('.archive-provider-fallback'));
+    assert.match(f.byId('archives-list').textContent, /missing/);
+    assert.equal(f.byId('archives-list').querySelector('img'), null);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('generic archive deletion uses stable ID, reads back the complete list and does not claim success on races', async () => {
+  const f = fixture({ hash: '#archives' });
+  try {
+    await waitFor(() => f.byId('archives-list').querySelector('.emby-archive-card'));
+    f.byId('archives-list').querySelector('.archive-delete').click();
+    await waitFor(() => f.server.archives.length === 0);
+    await waitFor(() => f.byId('archives-list').textContent.includes('作品库还是空的'));
+    assert.ok(f.calls.some(item => item.endpoint === `/archive-items/${f.server.archives[0]?.archive_id || `arc_${'a'.repeat(64)}`}` && item.method === 'DELETE'));
+    assert.ok(f.calls.some(item => item.endpoint === '/archives' && item.query.limit === '1000'));
     assert.deepEqual(f.errors, []);
   } finally { f.dom.window.close(); }
 });
@@ -361,8 +537,7 @@ domTest('task create defaults to ordinary downloads, CRUD flags and bounded back
     f.byId('page-actions').querySelector('button').click();
     await waitFor(() => f.byId('channel-dialog').open);
     assert.equal(f.byId('channel-plugin').value, '');
-    assert.deepEqual([...f.byId('channel-rating').options].map(option => option.value), ['', 'G', 'PG', 'PG-13', 'R', 'NC-17', 'TV-Y', 'TV-Y7', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA']);
-    assert.equal(f.byId('channel-rating').disabled, true);
+    assert.equal(f.byId('channel-plugin-fields').hidden, true);
     assert.equal(f.byId('channel-authors').disabled, true);
     f.input('channel-chat', '-100567890'); f.input('channel-title', '新来源'); f.input('channel-output', '/fixture/out'); f.submit('channel-form');
     await waitFor(() => !f.byId('channel-dialog').open);
@@ -397,45 +572,46 @@ domTest('Emby rating is enabled only for organizer tasks and is saved/read back'
     f.input('channel-chat', '-100567891');
     f.byId('channel-plugin').value = 'emby';
     f.byId('channel-plugin').dispatchEvent(new f.win.Event('change', { bubbles: true }));
-    assert.equal(f.byId('channel-rating').disabled, false);
-    f.byId('channel-rating').value = 'TV-PG';
+    const rating = f.byId('channel-plugin-field-0');
+    assert.ok(rating);
+    assert.equal(rating.disabled, false);
+    rating.value = 'TV-PG';
     f.submit('channel-form');
     await waitFor(() => !f.byId('channel-dialog').open);
     const created = f.calls.find(item => item.method === 'POST' && item.endpoint === '/channels');
     assert.equal(created.body.organizer, 'emby');
-    assert.equal(created.body.rating, 'TV-PG');
-    assert.equal(f.server.channels.at(-1).rating, 'TV-PG');
+    assert.deepEqual(created.body.plugin_options, { rating: 'TV-PG' });
+    assert.equal(f.server.channels.at(-1).plugin_options.rating, 'TV-PG');
     const edit = () => [...f.byId('channels-list').querySelectorAll('.task-card')].at(-1).querySelector('[aria-label="编辑任务"]').click();
     edit();
     await waitFor(() => f.byId('channel-dialog').open);
-    assert.equal(f.byId('channel-rating').value, 'TV-PG');
-    assert.equal(f.byId('channel-rating').disabled, false);
-    f.byId('channel-rating').value = 'NC-17';
+    assert.equal(f.byId('channel-plugin-field-0').value, 'TV-PG');
+    assert.equal(f.byId('channel-plugin-field-0').disabled, false);
+    f.byId('channel-plugin-field-0').value = 'NC-17';
     f.submit('channel-form');
     await waitFor(() => !f.byId('channel-dialog').open);
     const edited = f.calls.find(item => item.method === 'PUT' && item.endpoint === '/channels/new-stable');
-    assert.equal(edited.body.rating, 'NC-17');
+    assert.deepEqual(edited.body.plugin_options, { rating: 'NC-17' });
     assert.ok(f.calls.slice(f.calls.indexOf(edited) + 1).some(item => item.endpoint === '/channels' && item.method === 'GET'));
     edit();
     await waitFor(() => f.byId('channel-dialog').open);
-    assert.equal(f.byId('channel-rating').value, 'NC-17');
-    f.byId('channel-rating').value = '';
+    assert.equal(f.byId('channel-plugin-field-0').value, 'NC-17');
+    f.byId('channel-plugin-field-0').value = '';
     f.submit('channel-form');
     await waitFor(() => !f.byId('channel-dialog').open);
-    assert.equal(f.server.channels.at(-1).rating, '');
+    assert.equal(f.server.channels.at(-1).plugin_options.rating, '');
     edit();
     await waitFor(() => f.byId('channel-dialog').open);
-    assert.equal(f.byId('channel-rating').value, '');
-    f.byId('channel-rating').value = 'TV-14';
+    assert.equal(f.byId('channel-plugin-field-0').value, '');
+    f.byId('channel-plugin-field-0').value = 'TV-14';
     f.byId('channel-plugin').value = '';
     f.byId('channel-plugin').dispatchEvent(new f.win.Event('change', { bubbles: true }));
-    assert.equal(f.byId('channel-rating').disabled, true);
-    assert.equal(f.byId('channel-rating').value, '');
+    assert.equal(f.byId('channel-plugin-fields').hidden, true);
     f.submit('channel-form');
     await waitFor(() => !f.byId('channel-dialog').open);
     const ordinary = f.calls.filter(item => item.method === 'PUT' && item.endpoint === '/channels/new-stable').at(-1);
     assert.equal(ordinary.body.organizer, '');
-    assert.equal(Object.hasOwn(ordinary.body, 'rating'), false);
+    assert.equal(Object.hasOwn(ordinary.body, 'plugin_options'), false);
     assert.deepEqual(f.errors, []);
   } finally { f.dom.window.close(); }
 });
@@ -443,21 +619,21 @@ domTest('Emby rating is enabled only for organizer tasks and is saved/read back'
 domTest('rating readback mismatch keeps the editor open and reports the actual field', async () => {
   const f = fixture({ hash: '#channels' });
   f.server.channels[0].organizer = 'emby';
-  f.server.channels[0].rating = 'TV-MA';
+  f.server.channels[0].plugin_options = { rating: 'TV-MA' };
   try {
     await waitFor(() => f.byId('channels-list').querySelector('.task-card'));
     f.byId('channels-list').querySelector('[aria-label="编辑任务"]').click();
     await waitFor(() => f.byId('channel-dialog').open);
-    assert.equal(f.byId('channel-rating').value, 'TV-MA');
-    f.byId('channel-rating').value = 'PG';
+    assert.equal(f.byId('channel-plugin-field-0').value, 'TV-MA');
+    f.byId('channel-plugin-field-0').value = 'PG';
     f.server.overrides.set('GET /channels', () => new Response(JSON.stringify({
-      channels: f.server.channels.map(channel => ({ ...channel, rating: 'G' })),
+      channels: f.server.channels.map(channel => ({ ...channel, plugin_options: { rating: 'G' } })),
     }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
     f.submit('channel-form');
     await waitFor(() => !f.byId('channel-error').hidden);
-    assert.match(f.byId('channel-error').textContent, /rating.*读回值不一致/);
+    assert.match(f.byId('channel-error').textContent, /plugin_options.*读回值不一致/);
     assert.equal(f.byId('channel-dialog').open, true);
-    assert.equal(f.byId('channel-rating').value, 'PG');
+    assert.equal(f.byId('channel-plugin-field-0').value, 'PG');
     assert.deepEqual(f.errors, []);
   } finally { f.dom.window.close(); }
 });

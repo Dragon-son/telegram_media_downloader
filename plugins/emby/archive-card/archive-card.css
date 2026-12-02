@@ -10,8 +10,8 @@
 .emby-archive-plot { font-size: 11px; color: var(--subtle); margin-top: 9px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-line; }
 .emby-archive-copy .text-link { margin-top: 7px; background: transparent; border: 0; padding: 0; font: inherit; font-size: 11px; color: var(--accent); }
 .emby-archive-reaction-row { display: flex; align-items: center; gap: 8px; min-width: 0; margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--border); }
-.emby-archive-reaction-row .archive-reaction-refresh { width: 32px; height: 32px; min-height: 32px; margin-left: auto; flex: 0 0 auto; }
-.emby-archive-reaction-row .archive-reaction-values { min-width: 0; color: var(--text); font-size: 11px; overflow-wrap: anywhere; }
+.emby-archive-reaction-row .emby-archive-reaction-refresh { width: 32px; height: 32px; min-height: 32px; margin-left: auto; flex: 0 0 auto; }
+.emby-archive-reaction-row .emby-archive-reaction-values { min-width: 0; color: var(--text); font-size: 11px; overflow-wrap: anywhere; }
 .emby-detail-plot { white-space: pre-wrap; font-size: 13px; line-height: 1.9; margin: 14px 0 20px; color: var(--muted); }
 @media (max-width: 720px) {
   .emby-archive-copy { padding: 12px; }

@@ -1,0 +1,42 @@
+{
+  "id": "emby",
+  "name": "Emby",
+  "package_version": "1.0.0",
+  "api_version": 1,
+  "schema_version": 1,
+  "backend": "provider.py",
+  "legacy_owner": true,
+  "assets": {
+    "scripts": ["archive-card/archive-card.js", "editor/editor.js"],
+    "styles": ["archive-card/archive-card.css"]
+  },
+  "capabilities": ["archive_card", "rule_editor", "channel_options", "project_archive", "archive_actions"],
+  "channel_fields": [
+    {
+      "key": "rating",
+      "type": "select",
+      "label": "Emby 评级",
+      "legacy_key": "rating",
+      "default": "",
+      "options": [
+        {"value": "", "label": "不限"},
+        {"value": "G", "label": "G"},
+        {"value": "PG", "label": "PG"},
+        {"value": "PG-13", "label": "PG-13"},
+        {"value": "R", "label": "R"},
+        {"value": "NC-17", "label": "NC-17"},
+        {"value": "TV-Y", "label": "TV-Y"},
+        {"value": "TV-Y7", "label": "TV-Y7"},
+        {"value": "TV-G", "label": "TV-G"},
+        {"value": "TV-PG", "label": "TV-PG"},
+        {"value": "TV-14", "label": "TV-14"},
+        {"value": "TV-MA", "label": "TV-MA"}
+      ]
+    }
+  ],
+  "default_rule": {
+    "path": "defaults/rule.py",
+    "filename": "emby.py",
+    "name": "Emby 电影归档"
+  }
+}

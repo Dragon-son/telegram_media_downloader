@@ -212,12 +212,14 @@ def _public(manifest):
 
 
 class OrganizerEngine:
-    def __init__(self, state_dir, *, timeout=3.0):
+    def __init__(self, state_dir, *, timeout=3.0, packages=None):
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0.05 <= timeout <= 30:
             raise OrganizerError("Worker timeout must be between 0.05 and 30 seconds")
         self.state_dir = absolute_path(state_dir)
         self.timeout = float(timeout)
-        self.plugins = PluginRegistry(self.state_dir)
+        from .packages import PackageCatalog
+        self.packages = packages if packages is not None else PackageCatalog()
+        self.plugins = PluginRegistry(self.state_dir, catalog=self.packages)
 
     def _prepare(self, plugin_id, message, options):
         message = _message(message)
@@ -225,6 +227,19 @@ class OrganizerEngine:
             raise OrganizerError("Options must be a JSON object")
         options = _clean_options(options or {})
         snapshot = self.plugins.resolve(plugin_id, options.pop("plugin_version", None))
+        package = self.packages.get(plugin_id)
+        if package:
+            validator = getattr(package.hooks, 'validate_options', None)
+            if callable(validator):
+                reserved = {'authors', 'expected_media_count', 'expected_media_ids'}
+                specific = {key: value for key, value in options.items() if key not in reserved}
+                try:
+                    normalized = validator(specific)
+                    if not isinstance(normalized, dict) or set(normalized).intersection(reserved | {'plugin_version'}):
+                        raise ValueError('package returned reserved execution options')
+                    options.update(_clean_options(normalized))
+                except (ValueError, TypeError, KeyError) as exc:
+                    raise OrganizerError('Invalid plugin options: ' + str(exc)) from exc
         expected_count = options.get("expected_media_count")
         if expected_count is not None and (type(expected_count) is not int or expected_count != len(message["media"])):
             raise OrganizerError("Source album is incomplete (expected_media_count)")

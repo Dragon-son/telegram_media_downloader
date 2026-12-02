@@ -1,4 +1,5 @@
 """Archive identity and image reads under a server-selected explicit output root."""
+import hashlib
 import json
 import os
 import stat
@@ -65,50 +66,85 @@ def _root(job, config):
     return Path(os.path.abspath(str(output)))
 
 
-def _indexed_poster(root, directory, item, result):
+def _indexed_record(root, directory, item, result):
     """Honor the real engine's committed index AND per-item ownership marker."""
     try:
         marker = json.loads(read_managed(root, directory / '.organizer-item.json', 16384))
         index = json.loads(read_managed(root, root / '.organizer/index.json', 16 * 1024 * 1024))
         if not isinstance(marker, dict) or not isinstance(index, dict) or index.get('schema') != 1:
             return None
-        key = marker.get('source_key')
-        if not isinstance(key, str) or len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
+        source_key = marker.get('source_key')
+        if not isinstance(source_key, str) or len(source_key) != 64 or any(c not in '0123456789abcdef' for c in source_key):
             return None
-        committed = index.get('archives', {}).get(key)
-        if not isinstance(committed, dict) or not marker.get('transaction') or committed.get('_txn') != marker['transaction']:
+        source = result.get('source')
+        plugin_id = result.get('plugin_id')
+        if isinstance(source, dict) and isinstance(plugin_id, str):
+            chat_id = source.get('chat_id')
+            group_id, message_id = source.get('media_group_id'), source.get('message_id')
+            if type(chat_id) not in (int, str) or not str(chat_id):
+                return None
+            if group_id not in (None, ''):
+                identity = [plugin_id, str(chat_id), 'group', str(group_id)]
+            elif type(message_id) in (int, str) and str(message_id):
+                identity = [plugin_id, str(chat_id), 'message', str(message_id)]
+            else:
+                return None
+            expected_key = hashlib.sha256(
+                json.dumps(identity, ensure_ascii=False, separators=(',', ':')).encode('utf-8')).hexdigest()
+            if expected_key != source_key:
+                return None
+        else:
+            return None
+        committed = index.get('archives', {}).get(source_key)
+        if (not isinstance(committed, dict) or not marker.get('transaction')
+                or committed.get('_txn') != marker['transaction']):
             return None
         for field in ('plugin_id', 'plugin_version'):
             if field in result and committed.get(field) != result[field]:
                 return None
+        marker_key = marker.get('key')
+        if not isinstance(marker_key, str) or (item.get('key') is not None and marker_key != str(item['key'])):
+            return None
         for record in committed.get('items', []):
-            if not isinstance(record, dict) or record.get('key') != marker.get('key'):
+            if not isinstance(record, dict) or record.get('key') != marker_key:
                 continue
-            if item.get('key') is not None and record.get('key') != item['key']:
+            if under(root, record.get('directory', '')) != directory:
                 continue
-            if under(root, record.get('directory', '')) != directory or record.get('title') != item.get('title'):
-                continue
-            expected = under(root, item['poster'], directory)
-            poster = under(root, record.get('poster', ''), directory)
-            if expected != poster or not poster.is_relative_to(directory):
-                continue
-            # The manifest must explicitly declare this file as a media poster, not merely name a path.
-            for file in record.get('files', []):
-                if (isinstance(file, dict) and file.get('role') == 'poster' and
-                    under(root, file.get('path', '')) == poster and
-                    type(file.get('size')) is int and file['size'] > 0):
-                    return poster
+            # The stable engine key plus its transaction-bound ownership marker
+            # is authoritative; mutable title/card metadata is deliberately not.
+            return record
     except (ValueError, TypeError, OSError, KeyError, AttributeError, UnicodeError):
         return None
     return None
 
 
-def manifest_item(job, index, config):
+def _indexed_poster(root, directory, item, record):
+    """Validate the poster against its committed record and explicit role."""
+    try:
+        if not isinstance(item.get('poster'), str):
+            return None
+        expected = under(root, item['poster'], directory)
+        poster = under(root, record.get('poster', ''), directory)
+        if expected != poster or not poster.is_relative_to(directory):
+            return None
+        for file in record.get('files', []):
+            if (isinstance(file, dict) and file.get('role') == 'poster'
+                    and under(root, file.get('path', '')) == poster
+                    and type(file.get('size')) is int and file['size'] > 0):
+                return poster
+    except (ValueError, TypeError, OSError, KeyError, AttributeError, UnicodeError):
+        pass
+    return None
+
+
+def archive_item(job, index, config):
+    """Resolve a visible archive item without requiring an image/poster asset."""
     result = job.get('result') or {}
     if not isinstance(result, dict):
         raise NotFoundError('归档 manifest 格式无效')
     items = result.get('items') or []
-    if not isinstance(items, list) or job['status'] != 'completed' or not isinstance(index, int) or not 0 <= index < len(items):
+    if (not isinstance(items, list) or job['status'] != 'completed'
+            or type(index) is not int or not 0 <= index < len(items)):
         raise NotFoundError('归档不存在')
     item = items[index]
     if isinstance(item, dict) and item.get('archive_deleted'):
@@ -118,13 +154,18 @@ def manifest_item(job, index, config):
             raise ValueError('invalid archive item')
         root = _root(job, config)
         directory = under(root, item['directory'])
-        indexed = _indexed_poster(root, directory, item, result)
-        if indexed is not None:
-            return item, root, indexed
+        record = _indexed_record(root, directory, item, result)
+        if record is not None:
+            return item, root, record
         # A real engine archive must NEVER fall through to an older sidecar:
         # removed/replaced index records are authoritative, including old jobs.
         if 'relative_directory' in item and 'files' in item:
             raise ValueError('engine archive is not in the committed index')
+        # Pre-index compatibility records can only establish ownership through
+        # the old manifest+poster declaration. A posterless legacy row is kept
+        # fail-closed; new posterless packages are proven by the engine index.
+        if not isinstance(item.get('poster'), str):
+            raise ValueError('legacy archive lacks its ownership manifest')
         candidates = []
         for value in (item.get('manifest'), result.get('manifest')):
             if isinstance(value, str):
@@ -141,28 +182,62 @@ def manifest_item(job, index, config):
             records = manifest.get('items')
             if not isinstance(records, list):
                 records = [manifest.get('item') or manifest]
-            for record in records:
-                if not isinstance(record, dict):
+            for legacy in records:
+                if not isinstance(legacy, dict):
                     continue
-                claimed = record.get('directory')
+                claimed = legacy.get('directory')
                 if claimed is not None and under(root, claimed) != directory:
                     continue
-                if record.get('title') != item.get('title'):
+                if legacy.get('title') != item.get('title'):
                     continue
-                poster = record.get('poster')
-                if isinstance(poster, str) and isinstance(item.get('poster'), str):
+                poster = legacy.get('poster')
+                if isinstance(poster, str):
                     expected = under(root, item['poster'], directory)
                     actual = under(root, poster, directory)
                     if actual == expected and actual.is_relative_to(directory):
-                        matched = actual
+                        matched = {'poster': str(actual), 'legacy_manifest': True}
                         break
             if matched:
                 break
         if matched is None:
-            raise ValueError('manifest does not authorize poster')
+            raise ValueError('manifest does not authorize archive item')
         return item, root, matched
     except (KeyError, TypeError, ValueError, OSError) as exc:
         raise NotFoundError('未找到有效的归档 manifest') from exc
+
+
+def manifest_item(job, index, config):
+    """Resolve a poster under the same committed ownership checks as archives."""
+    item, root, record = archive_item(job, index, config)
+    poster = _indexed_poster(root, under(root, item['directory']), item, record)
+    if poster is None and isinstance(record, dict) and record.get('legacy_manifest') is True:
+        try:
+            poster = under(root, record.get('poster', ''))
+        except (TypeError, ValueError):
+            poster = None
+    if poster is None:
+        raise NotFoundError('归档没有已验证的海报')
+    return item, root, poster
+
+
+def archive_deletion_revision(archive_id, root, directory):
+    """Stable UI revision bound to the managed folder inode, not card metadata."""
+    root = Path(os.path.abspath(str(root)))
+    path = under(root, directory)
+    fd = os.open('/', _DIR_FLAGS)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError('archive target is not a directory')
+        payload = json.dumps([archive_id, info.st_dev, info.st_ino],
+                             ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        return hashlib.sha256(payload).hexdigest()
+    finally:
+        os.close(fd)
 
 
 def deletion_target(job, index, config):

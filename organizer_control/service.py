@@ -1,19 +1,22 @@
 """Management orchestration independent from Flask and Telegram client imports."""
+import hashlib
 import inspect
+import json
 import re
 import uuid
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
-from .archives import deletion_status, deletion_target, manifest_item, poster_bytes
+from organizer.packages import PackageCatalog
+
+from .archives import archive_item, deletion_status, deletion_target, manifest_item, poster_bytes, under, _root as archive_root
 from .auth import AuthStore
-from .config import ConfigStore, RATING_OPTIONS
+from .config import ConfigStore
 from .errors import ConflictError, NotFoundError, UnavailableError, ValidationError
 from .jobs import JobStore, pagination
-from .persistence import redact, sanitize
+from .persistence import redact, sanitize, locked
 from .runtime import _with_binding
 
 
@@ -26,24 +29,6 @@ def _text(value, name, maximum=65536, empty=False):
     if not isinstance(value, str) or len(value.encode('utf-8')) > maximum or '\x00' in value or (not empty and not value.strip()):
         raise ValidationError(name + ' 必须是有效字符串')
     return value
-
-
-def _source_message_link(source):
-    value = source.get('source_url')
-    if isinstance(value, str):
-        try:
-            url = urlsplit(value)
-            if (url.scheme in ('https', 'http') and url.hostname in ('t.me', 'telegram.me')
-                    and not url.username and not url.password and not url.port and url.path.startswith('/')
-                    and '?' not in url.path and '#' not in url.path):
-                return urlunsplit(('https', 't.me', url.path, '', ''))
-        except ValueError:
-            pass
-    chat_id, message_id = source.get('chat_id'), source.get('message_id')
-    match = re.fullmatch(r'-100([0-9]+)', str(chat_id))
-    if match and type(message_id) is int and message_id > 0:
-        return 'https://t.me/c/{}/{}'.format(match.group(1), message_id)
-    return None
 
 
 def plugin_id(value):
@@ -73,6 +58,15 @@ class ManagementService:
         self.state_dir = Path(state_dir or (jobs.path.parent if jobs is not None else self.config.state_dir / 'organizer-state')).absolute()
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.engine = engine
+        engine_packages = getattr(engine, 'packages', None) if engine is not None else None
+        configured_packages = getattr(self.config, 'packages', None)
+        # Do not treat MagicMock attributes from isolated fake engines as a
+        # package catalog; the catalog must be a real validated instance.
+        self.packages = (engine_packages if isinstance(engine_packages, PackageCatalog)
+                         else configured_packages if isinstance(configured_packages, PackageCatalog)
+                         else PackageCatalog())
+        self.config.packages = self.packages
+        self.config.plugin_state_dir = self.state_dir
         self.jobs = jobs or JobStore(self.state_dir / 'jobs.sqlite3')
         self.jobs.secrets_provider = self.config.secret_values
         self.runtime = runtime
@@ -116,6 +110,78 @@ class ManagementService:
             runtime['download_error'] = sanitize(str(exc), self.config.secret_values())
         return {'runtime': runtime, 'stats': self.jobs.stats(),
                 'download_state': state}
+
+    def plugin_packages(self):
+        """Return only package metadata explicitly exposed by the catalog."""
+        return self.packages.list()
+
+    def plugin_package(self, identifier):
+        identifier = plugin_id(identifier)
+        package = self.packages.get(identifier)
+        if package is None:
+            raise NotFoundError('插件包不存在')
+        return package
+
+    @staticmethod
+    def _settings_revision(options):
+        encoded = json.dumps(options, ensure_ascii=False, sort_keys=True,
+                             separators=(',', ':'), allow_nan=False).encode('utf-8')
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _package_settings_lock(self, package):
+        data = package.data(self.state_dir)
+        data.ensure()
+        return data.root / 'settings-options.lock'
+
+    def _package_settings_unlocked(self, identifier):
+        package = self.plugin_package(identifier)
+        data = package.data(self.state_dir)
+        data.ensure()
+        stored = data.read_json('settings', 'options.json', None)
+        if stored is None:
+            defaults = getattr(package.hooks, 'default_options', None)
+            initial = defaults() if callable(defaults) else {}
+            from .plugin_options import validate_options
+            options = validate_options(identifier, initial, self.packages)
+            stored = data.write_json('settings', 'options.json', options)
+        if not isinstance(stored, dict):
+            raise ValidationError('插件设置文件格式无效')
+        from .plugin_options import validate_options
+        options = validate_options(identifier, stored, self.packages)
+        return package, data, options
+
+    def _package_settings(self, identifier):
+        package = self.plugin_package(identifier)
+        with locked(self._package_settings_lock(package)):
+            return self._package_settings_unlocked(identifier)
+
+    def plugin_settings(self, identifier):
+        package = self.plugin_package(identifier)
+        with locked(self._package_settings_lock(package)):
+            package, _data, options = self._package_settings_unlocked(identifier)
+            return {'plugin_id': package.manifest['id'], 'options': options,
+                    'revision': self._settings_revision(options)}
+
+    def save_plugin_settings(self, identifier, spec):
+        _object(spec)
+        if set(spec) != {'options', 'expected_revision'}:
+            raise ValidationError('插件设置必须提交 options 和 expected_revision')
+        expected = spec['expected_revision']
+        if not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected):
+            raise ValidationError('expected_revision 必须是当前插件设置 revision')
+        package = self.plugin_package(identifier)
+        with locked(self._package_settings_lock(package)):
+            package, data, current = self._package_settings_unlocked(identifier)
+            revision = self._settings_revision(current)
+            if expected != revision:
+                raise ConflictError('插件设置已更新，请重新读取后再保存')
+            from .plugin_options import validate_options
+            options = validate_options(identifier, spec['options'], self.packages)
+            if options != current:
+                data.write_json('settings', 'options.json', options)
+            package, _data, saved = self._package_settings_unlocked(identifier)
+            return {'plugin_id': package.manifest['id'], 'options': saved,
+                    'revision': self._settings_revision(saved)}
 
     def _plugins(self):
         if self.engine is None or getattr(self.engine, 'plugins', None) is None:
@@ -248,11 +314,24 @@ class ManagementService:
         payload['media'] = normalized
         options = body.get('options', {})
         _object(options, 'options')
-        # Never pass credentials, session objects, raw unsaved code or arbitrary filesystem roots into scripts.
-        if 'rating' in options:
-            if not isinstance(options['rating'], str) or options['rating'] not in RATING_OPTIONS:
-                raise ValidationError('无效 Emby 评级')
-        safe_options = {k: options[k] for k in ('plugin_version', 'authors', 'rating') if k in options}
+        # Preserve only explicit host-reserved preview controls; plugin-specific
+        # keys are normalized by the installed package's real validator.
+        controls = {}
+        if 'plugin_version' in options:
+            version = options['plugin_version']
+            if type(version) is not int or version < 1:
+                raise ValidationError('plugin_version 必须是正整数')
+            controls['plugin_version'] = version
+        if 'authors' in options:
+            authors = options['authors']
+            if not isinstance(authors, list) or len(authors) > 1000 or any(not isinstance(v, str) for v in authors):
+                raise ValidationError('authors 必须是字符串数组')
+            controls['authors'] = authors
+        from .plugin_options import validate_options
+        plugin_options = {key: value for key, value in options.items()
+                          if key not in ('plugin_version', 'authors')}
+        safe_options = validate_options(identifier, plugin_options, self.packages)
+        safe_options.update(controls)
         return self.engine.preview(identifier, payload, options=safe_options)
 
     def save_channel(self, patch, identifier=None, revision=None):
@@ -403,8 +482,115 @@ class ManagementService:
         return {'state': saved, 'download_state': self.downloads()['download_state'], 'applied': applied,
                 'runtime': runtime, 'message': '已应用到实际下载运行时' if applied else '已保存期望状态；等待连接后由运行时应用'}
 
-    def archives(self, limit=None, offset=0):
-        pagination(limit if limit is not None else 1000, offset)
+    @staticmethod
+    def _archive_source(job, result):
+        job_source = job.get('source') if isinstance(job.get('source'), dict) else {}
+        result_source = result.get('source') if isinstance(result.get('source'), dict) else {}
+        return {**job_source, **result_source}
+
+    @staticmethod
+    def _safe_archive_value(value, depth=0):
+        """Bound generated card data and remove credentials/local file metadata."""
+        if depth > 12:
+            raise ValidationError('归档卡片数据嵌套过深')
+        blocked = ('password', 'secret', 'token', 'credential', 'session', 'authorization',
+                   'api_hash', 'path', 'directory', 'filename', 'manifest', 'files')
+        if isinstance(value, Mapping):
+            cleaned = {}
+            for key, item in value.items():
+                if not isinstance(key, str) or any(part in key.lower() for part in blocked):
+                    continue
+                cleaned[key] = ManagementService._safe_archive_value(item, depth + 1)
+            return cleaned
+        if isinstance(value, list):
+            return [ManagementService._safe_archive_value(item, depth + 1) for item in value[:512]]
+        if value is None or type(value) in (str, int, bool):
+            return value[:65536] if isinstance(value, str) else value
+        if type(value) is float:
+            import math
+            if math.isfinite(value):
+                return value
+        raise ValidationError('归档卡片必须是有限 JSON 数据')
+
+    def _archive_identity(self, job, result, item, index, owner, root):
+        source = self._archive_source(job, result)
+        chat_id = source.get('chat_id')
+        media_group_id, message_id = source.get('media_group_id'), source.get('message_id')
+        stable_source = None
+        if type(chat_id) in (str, int) and str(chat_id):
+            if media_group_id not in (None, '') and type(media_group_id) in (str, int):
+                stable_source = ['chat', str(chat_id), 'group', str(media_group_id)]
+            elif type(message_id) in (str, int) and str(message_id):
+                stable_source = ['chat', str(chat_id), 'message', str(message_id)]
+        key = item.get('key')
+        stable_key = str(key) if type(key) in (str, int) and not isinstance(key, bool) and str(key) else None
+        if stable_source is not None and stable_key is not None:
+            identity = {'plugin_id': owner or None, 'source': stable_source, 'item_key': stable_key}
+            if owner is None:
+                reported = result.get('plugin_id', job.get('plugin_id'))
+                identity['unregistered_package'] = reported if isinstance(reported, str) and len(reported) <= 64 else ''
+            source_identity = {'kind': 'telegram', 'value': stable_source}
+        else:
+            # Old rows without durable source/item identity remain addressable
+            # by their managed folder, never by title or reaction/card data.
+            directory = item.get('directory')
+            try:
+                relative = str(under(root, directory).relative_to(root)) if isinstance(directory, str) else ''
+            except (ValueError, TypeError):
+                relative = ''
+            if not relative:
+                relative = 'legacy-job:{}:index:{}'.format(job.get('id', ''), index)
+            identity = {'plugin_id': owner, 'legacy_directory': relative}
+            source_identity = {'kind': 'legacy-directory', 'value': relative}
+            stable_key = None
+        digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True,
+                                           separators=(',', ':')).encode('utf-8')).hexdigest()
+        return 'arc_' + digest, source, source_identity, stable_key
+
+    @staticmethod
+    def _manifest_owner(result, job, catalog):
+        try:
+            row = dict(job) if isinstance(job, dict) else {}
+            # SQLite rows expose plugin_id=None even for pre-package jobs. Treat
+            # that as absent metadata, but an explicit unknown string remains a
+            # hard ownership failure in PackageCatalog.owner.
+            if 'plugin_id' not in result and row.get('plugin_id') is None:
+                row.pop('plugin_id', None)
+            owner = catalog.owner(result, row)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return owner if isinstance(owner, str) else None
+
+    def _project_archive(self, package, item, source, context, archive_id):
+        hooks = getattr(package, 'hooks', None)
+        projector = getattr(hooks, 'project_archive', None)
+        if not callable(projector):
+            raise ValidationError('插件未声明归档展示投影')
+        projection = projector(item, source, context)
+        if not isinstance(projection, dict):
+            raise ValidationError('插件归档投影必须是对象')
+        expected = package.manifest.get('schema_version')
+        if type(expected) is not int or type(projection.get('schema_version')) is not int or projection['schema_version'] != expected:
+            raise ValidationError('插件归档 schema 不受支持')
+        cleaned = self._safe_archive_value(projection)
+        encoded = json.dumps(cleaned, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        if len(encoded.encode('utf-8')) > 65536:
+            raise ValidationError('插件归档投影超过 64 KiB')
+        data = package.data(self.state_dir)
+        data.ensure()
+        identity = {'archive_id': archive_id, 'plugin_id': package.manifest['id'],
+                    'source_identity': context['source_identity'], 'item_key': context.get('item_key')}
+        old_identity = data.read_json('state', 'archive-identities/{}.json'.format(archive_id), None)
+        if old_identity is not None and old_identity != identity:
+            raise ValidationError('稳定归档身份已由其他来源占用')
+        if old_identity != identity:
+            data.write_json('state', 'archive-identities/{}.json'.format(archive_id), identity)
+        relative = 'archive-cards/{}.json'.format(archive_id)
+        if data.read_json('generated', relative, None) != cleaned:
+            data.write_json('generated', relative, cleaned)
+        return cleaned
+
+    def _archive_entries(self, *, project=True):
         config, entries, seen = self.config.read(), [], set()
         for job in self._all_jobs('completed'):
             result = job.get('result') or {}
@@ -413,8 +599,6 @@ class ManagementService:
             for index, item in enumerate(result.get('items') or []):
                 if not isinstance(item, dict) or item.get('archive_deleted'):
                     continue
-                # Recovery must run even when the last item is quarantined or
-                # already committed away: neither case has a readable manifest.
                 deletion = deletion_status(self.engine, job, index, config)
                 if not deletion.pop('present', True):
                     revision = deletion.get('deletion_revision')
@@ -422,109 +606,160 @@ class ManagementService:
                         self.jobs.mark_archive_deleted(result, index, revision)
                     continue
                 try:
-                    manifest_item(job, index, config)
+                    _verified_item, root, record = archive_item(job, index, config)
                 except NotFoundError:
                     continue
-                if item['directory'] in seen:
+                owner = self._manifest_owner(result, job, self.packages)
+                archive_id, source, source_identity, stable_key = self._archive_identity(
+                    job, result, item, index, owner, root)
+                if archive_id in seen:
                     continue
-                seen.add(item['directory'])
-                entry = {k: item.get(k, '') for k in ('title', 'author', 'plot', 'directory')}
-                # The rule/plugin owns presentation and item layout. Expose its
-                # stable owner and bounded provider metadata without exposing
-                # local file inventories or client-supplied paths.
-                plugin_id = result.get('plugin_id')
-                if not isinstance(plugin_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', plugin_id):
-                    # All pre-provider archive rows in this single-plugin
-                    # installation were produced by Emby.
-                    plugin_id = 'emby'
-                plugin_data = item.get('metadata', {})
-                source = result.get('source') if isinstance(result.get('source'), dict) else {}
-                job_source = job.get('source') if isinstance(job.get('source'), dict) else {}
-                message_source = {**job_source, **source}
-                source_chat_title = message_source.get('chat_title')
-                if not isinstance(source_chat_title, str) or not source_chat_title.strip():
-                    source_chat_title = str(message_source.get('chat_id') or '')
-                entry.update(job_id=job['id'], index=index,
-                             poster_url='/api/organizer/archives/{}/{}/poster'.format(job['id'], index),
-                             plugin_id=plugin_id,
-                             plugin_version=result.get('plugin_version'),
-                             plugin_data=self.safe(plugin_data),
-                             source_chat_title=source_chat_title,
-                             source_chat_id=message_source.get('chat_id'),
-                             source_message_id=message_source.get('message_id'),
-                             source_message_url=_source_message_link(message_source),
-                             reaction_counts=message_source.get('reaction_counts'),
-                             reaction_counts_checked_at=message_source.get('reaction_counts_checked_at'))
+                seen.add(archive_id)
+                version = result.get('plugin_version', job.get('plugin_version'))
+                poster_url = None
+                if isinstance(item.get('poster'), str) and record.get('poster'):
+                    poster_url = '/api/organizer/archives/{}/{}/poster'.format(job['id'], index)
+                supported, plugin_data, compatibility = False, {}, {}
+                package = self.packages.get(owner) if owner else None
+                if package is not None and project:
+                    context = {'archive_id': archive_id, 'job_id': job['id'], 'index': index,
+                               'plugin_id': owner, 'plugin_version': version,
+                               'poster_url': poster_url, 'source_identity': source_identity,
+                               'item_key': stable_key}
+                    try:
+                        plugin_data = self._project_archive(package, item, source, context, archive_id)
+                        compatibility = plugin_data.get('compatibility', {})
+                        supported = True
+                    except (ValidationError, ValueError, TypeError, KeyError, AttributeError, ImportError):
+                        # Preserve a generic row for future/unknown card data.
+                        # Display/action support is not filesystem authority.
+                        try:
+                            raw_data = item.get('metadata', {})
+                            plugin_data = self._safe_archive_value(raw_data)
+                        except ValidationError:
+                            plugin_data = {}
+                elif project:
+                    raw = item.get('metadata', {})
+                    try:
+                        plugin_data = self._safe_archive_value(raw)
+                    except ValidationError:
+                        plugin_data = {}
+                entry = {'archive_id': archive_id, 'plugin_id': owner,
+                         'plugin_version': version, 'plugin_data': self.safe(plugin_data),
+                         'plugin_actions_supported': supported,
+                         'title': item.get('title', ''), 'author': item.get('author', ''),
+                         'plot': item.get('plot', ''), 'directory': item.get('directory', ''),
+                         'poster_url': poster_url, 'job_id': job['id'], 'index': index}
+                if supported and isinstance(compatibility, Mapping):
+                    # Packages may add their own public display fields, but
+                    # cannot replace host-selected identity or file authority.
+                    reserved = {'archive_id', 'plugin_id', 'plugin_version', 'plugin_data',
+                                'plugin_actions_supported', 'directory', 'job_id', 'index',
+                                'deletable', 'deletion_revision', 'deletion_reason'}
+                    for key, value in compatibility.items():
+                        if key not in reserved:
+                            entry[key] = value
                 entry.update(deletion)
+                if owner is None:
+                    entry.update(deletable=False, deletion_revision=None,
+                                 deletion_reason='归档所有者不可用；已保留原记录')
                 entries.append(entry)
-        return {'archives': entries[offset:offset + limit] if limit is not None else entries[offset:], 'total': len(entries)}
+        return entries
+
+    def archives(self, limit=None, offset=0):
+        pagination(limit if limit is not None else 1000, offset)
+        entries = self._archive_entries()
+        return {'archives': entries[offset:offset + limit] if limit is not None else entries[offset:],
+                'total': len(entries)}
+
+    def _all_archive_entries(self, *, project=True):
+        if not project:
+            # Generic deletion resolves the same committed ownership/revision
+            # checks without loading providers or inspecting mutable card data.
+            return self._archive_entries(project=False)
+        offset, result = 0, []
+        while True:
+            batch = self.archives(limit=1000, offset=offset)
+            result.extend(batch['archives'])
+            offset += len(batch['archives'])
+            if offset >= batch['total'] or not batch['archives']:
+                break
+        return result
+
+    def _archive_by_id(self, archive_id, *, project=True):
+        if not isinstance(archive_id, str) or not re.fullmatch(r'arc_[0-9a-f]{64}', archive_id):
+            raise NotFoundError('归档作品不存在')
+        for entry in self._all_archive_entries(project=project):
+            if entry['archive_id'] == archive_id:
+                return entry
+        raise NotFoundError('归档作品不存在或已删除')
+
+    def _archive_record_by_id(self, archive_id):
+        """Find the stable job/index after a committed deletion for safe retry."""
+        config = self.config.read()
+        for job in self._all_jobs('completed'):
+            result = job.get('result') or {}
+            items = result.get('items') if isinstance(result, dict) else None
+            if not isinstance(items, list):
+                continue
+            owner = self._manifest_owner(result, job, self.packages)
+            for index, item in enumerate(items):
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    root = archive_root(job, config)
+                    candidate, source, source_identity, stable_key = self._archive_identity(
+                        job, result, item, index, owner, root)
+                except (ValueError, TypeError, KeyError, OSError):
+                    continue
+                if candidate != archive_id:
+                    continue
+                if not owner or self.packages.get(owner) is None:
+                    raise ConflictError('归档所有者未安装，不能执行删除')
+                return {'archive_id': archive_id, 'plugin_id': owner,
+                        'job_id': job['id'], 'index': index, 'plugin_actions_supported': False,
+                        'deletable': True, 'deletion_revision': None}
+        raise NotFoundError('归档作品不存在或已删除')
+
+    def archive_action(self, archive_id, action, body=None):
+        if not isinstance(action, str) or not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', action):
+            raise ValidationError('无效归档动作')
+        if body is not None:
+            _object(body, 'action body')
+        entry = self._archive_by_id(archive_id)
+        owner = entry.get('plugin_id')
+        package = self.plugin_package(owner) if isinstance(owner, str) else None
+        if package is None or not entry.get('plugin_actions_supported'):
+            raise ConflictError('插件归档 schema 不支持该动作')
+        hooks = getattr(package, 'hooks', None)
+        callback = getattr(hooks, 'archive_action', None)
+        if not callable(callback):
+            raise ValidationError('插件未声明归档动作')
+        result = callback(self, entry['job_id'], entry['index'], action, body)
+        if not isinstance(result, Mapping):
+            raise UnavailableError('插件归档动作返回格式无效')
+        updated = self._archive_by_id(archive_id)
+        public = dict(result)
+        public['archive'] = updated
+        public['archive_entry'] = updated
+        return self.safe(public)
 
     def refresh_archive_reactions(self, job_id, index):
+        """Compatibility dispatcher for the former job/index endpoint."""
         if type(index) is not int or index < 0:
             raise ValidationError('归档序号必须是非负整数')
-        job = self.jobs.get(job_id)
-        result = job.get('result') or {}
-        items = result.get('items') if isinstance(result, dict) else None
-        if (job.get('status') != 'completed' or not isinstance(items, list)
-                or index >= len(items) or not isinstance(items[index], dict)
-                or items[index].get('archive_deleted')):
+        entry = next((value for value in self._all_archive_entries()
+                      if value['job_id'] == job_id and value['index'] == index), None)
+        if entry is None:
             raise NotFoundError('归档作品不存在或已删除')
-        manifest_item(job, index, self.config.read())
-        result_source = result.get('source') if isinstance(result.get('source'), dict) else {}
-        job_source = job.get('source') if isinstance(job.get('source'), dict) else {}
-        source = {**job_source, **result_source}
-        raw_chat_id, raw_message_id = source.get('chat_id'), source.get('message_id')
-        if (type(raw_chat_id) not in (int, str) or not re.fullmatch(r'-?[0-9]+', str(raw_chat_id))
-                or type(raw_message_id) not in (int, str) or not re.fullmatch(r'[0-9]+', str(raw_message_id))):
-            raise UnavailableError('归档缺少可验证的 Telegram 来源消息身份')
-        chat_id, message_id = int(str(raw_chat_id)), int(str(raw_message_id))
-        if chat_id == 0 or message_id <= 0:
-            raise UnavailableError('归档缺少可验证的 Telegram 来源消息身份')
-        callback = getattr(self.runtime, 'refresh_archive_reactions', None) if self.runtime else None
-        if not callable(callback):
-            raise UnavailableError('Telegram 运行时未连接，暂时无法刷新反应数量')
-        value = _sync(callback(job_id, index))
-        if not isinstance(value, dict):
-            raise UnavailableError('Telegram 运行时返回了无效的反应数据')
-        if value.get('chat_id') != chat_id or value.get('message_id') != message_id:
-            raise UnavailableError('Telegram 返回的来源消息与归档记录不一致')
-        counts = value.get('reaction_counts')
-        if not isinstance(counts, list) or len(counts) > 100:
-            raise UnavailableError('Telegram 返回的反应数量格式无效')
-        for entry in counts:
-            if (not isinstance(entry, dict) or type(entry.get('count')) is not int
-                    or entry['count'] <= 0
-                    or not ((isinstance(entry.get('emoji'), str) and entry['emoji'])
-                            or (isinstance(entry.get('label'), str) and entry['label']))):
-                raise UnavailableError('Telegram 返回了无效的反应计数')
-        checked_at = value.get('reaction_counts_checked_at')
-        if not isinstance(checked_at, str) or not checked_at or len(checked_at) > 64:
-            raise UnavailableError('Telegram 返回了无效的反应读取时间')
-        chat_title = value.get('chat_title')
-        if not isinstance(chat_title, str) or not chat_title.strip() or len(chat_title.encode('utf-8')) > 512:
-            chat_title = source.get('chat_title')
-            if not isinstance(chat_title, str) or not chat_title.strip() or len(chat_title.encode('utf-8')) > 512:
-                chat_title = str(chat_id)
-        updates = {'reaction_counts': counts, 'reaction_counts_checked_at': checked_at,
-                   'chat_title': chat_title}
-        source_url = _source_message_link(value)
-        if source_url:
-            updates['source_url'] = source_url
-        saved = self.jobs.update_archive_reactions(
-            job_id, index, expected_chat_id=chat_id, expected_message_id=message_id,
-            source_updates=updates)
-        stored_source = saved.get('result', {}).get('source') or {}
-        if (stored_source.get('reaction_counts') != counts
-                or stored_source.get('reaction_counts_checked_at') != checked_at):
-            raise UnavailableError('反应数量已读取，但持久化读回不一致')
-        return {'job_id': job_id, 'index': index,
-                'source_chat_title': stored_source.get('chat_title') or str(chat_id),
-                'source_chat_id': chat_id, 'source_message_id': message_id,
-                'source_message_url': _source_message_link(stored_source),
-                'reaction_counts': stored_source.get('reaction_counts'),
-                'reaction_counts_checked_at': stored_source.get('reaction_counts_checked_at')}
+        result = self.archive_action(entry['archive_id'], 'refresh_reactions', {})
+        legacy = {key: result[key] for key in (
+            'job_id', 'index', 'source_chat_title', 'source_chat_id', 'source_message_id',
+            'source_message_url', 'reaction_counts', 'reaction_counts_checked_at') if key in result}
+        legacy['archive'] = result['archive']
+        return legacy
 
-    def delete_archive(self, job_id, index, spec):
+    def _delete_archive_record(self, job_id, index, spec):
         _object(spec)
         if set(spec) != {'delete_files', 'expected_revision'} or spec.get('delete_files') is not True:
             raise ValidationError('删除必须显式提交 delete_files:true 和 expected_revision；不接受本地路径')
@@ -547,6 +782,41 @@ class ManagementService:
         # the same revision. Historical job offsets and sibling URLs stay stable.
         self.jobs.mark_archive_deleted(reference, index, revision)
         return dict(result, job_id=job_id, index=index)
+
+    def delete_archive_item(self, archive_id, spec):
+        try:
+            entry = self._archive_by_id(archive_id, project=False)
+            if not entry.get('deletable') or entry.get('deletion_revision') is None:
+                raise ConflictError(entry.get('deletion_reason') or '归档当前不可删除')
+            if not entry.get('plugin_id'):
+                raise ConflictError('归档所有者未安装，不能执行删除')
+        except NotFoundError:
+            # An ID remains retryable after a crash committed the engine
+            # tombstone but before the job audit row was updated. The job is
+            # only a lookup key; the engine revalidates ownership and revision.
+            entry = self._archive_record_by_id(archive_id)
+        return self._delete_archive_record(entry['job_id'], entry['index'], spec)
+
+    def delete_archive(self, job_id, index, spec):
+        """Compatibility job/index wrapper; all authorization remains server-side."""
+        entry = next((value for value in self._all_archive_entries(project=False)
+                      if value['job_id'] == job_id and value['index'] == index), None)
+        if entry is None:
+            if type(index) is not int or index < 0:
+                raise NotFoundError('归档作品不存在或已删除')
+            job = self.jobs.get(job_id)
+            result = job.get('result') or {}
+            items = result.get('items') if isinstance(result, dict) else None
+            if (job.get('status') != 'completed' or not isinstance(items, list)
+                    or index >= len(items) or not isinstance(items[index], dict)):
+                raise NotFoundError('归档作品不存在或已删除')
+            owner = self._manifest_owner(result, job, self.packages)
+            if not owner or self.packages.get(owner) is None:
+                raise ConflictError('归档所有者未安装，不能执行删除')
+            return self._delete_archive_record(job_id, index, spec)
+        if not entry.get('deletable') or entry.get('deletion_revision') is None:
+            raise ConflictError(entry.get('deletion_reason') or '归档当前不可删除')
+        return self._delete_archive_record(job_id, index, spec)
 
     def poster(self, job_id, index):
         return poster_bytes(self.jobs.get(job_id), index, self.config.read())

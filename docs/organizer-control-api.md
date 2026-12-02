@@ -91,7 +91,7 @@ HTTP 前缀、字段和动作见 `docs/organizer-contract.md`。全部写入需�
 - 归档列表只列 manifest 授权条目，同目录元数据刷新不重复计数。真实引擎使用 output/.organizer/index.json + .organizer-item.json 事务/来源标记；海报必须在声明 output_dir 下、与已提交 manifest 文件条目一致。图片大小有上限、检查 magic/MIME；逐级 O_NOFOLLOW 打开拒绝路径穿越/符号链接，不接受 path 查询参数。另兼容同目录 manifest.json/.organizer-manifest.json/.organizer.json 的显式海报清单。
 - 归档列表附 `deletable/deletion_revision/deletion_reason`。`DELETE /archives/<job_id>/<index>` 必须显式提交 `{delete_files:true,expected_revision:<列表token>}`，拒绝任意 path/directory；保留密码、JSON 与 CSRF。只删除所选作品记录及本地整理文件，不删除同消息兄弟作品、原下载缓存或 Telegram 消息；历史任务保留审计及稳定 item offset，归档 tombstone 防止旧任务或元数据刷新复活。
 - 删除只确认 manifest 对应的作品文件夹仍是实际目录，并使用目录锁、无跟随链接的移动与递归清理；不再核对文件清单、文件大小、摘要、内容、额外旁车文件或符号链接。这样 Emby 新增/改写的元数据不会阻止删除；文件夹不存在、路径被替换、归档所有权冲突或 revision 过期时仍拒绝。journal+隔离目录支持崩溃回滚或重试清理；网页删除成功也会重新 GET 全列表确认。
-- `/archives` 条目提供 `plugin_id/plugin_version/plugin_data`：前两者来自生成该归档的固定规则，`plugin_data` 来自该规则 item 的可选有限 JSON `metadata`。插件可在 `plugin_data.schema_version` 保存独立的展示负载 schema 版本。前端按 `plugin_id` 调用同一插件的受信任卡片模块；卡片和详情布局、插件自有展示字段由插件实现，宿主不假设具体文件夹结构。历史兼容归档缺少 `plugin_id` 时按当前单插件实例回退为 `emby`，不改写任务记录。
+- `/archives` 条目提供 `plugin_id/plugin_version/plugin_data`：前两者来自生成该归档的固定规则，`plugin_data` 来自该规则 item 的可选有限 JSON `metadata`。插件可在 `plugin_data.schema_version` 保存独立的展示负载 schema 版本。前端按 `plugin_id` 调用同一插件的受信任卡片模块；卡片和详情布局、插件自有展示字段由插件实现，宿主不假设具体文件夹结构。历史归属通过插件包的显式 legacy-owner 声明解析，宿主不设置默认 Emby；不改写历史任务。稳定 `archive_id` 与 `schema_version` 独立于规则执行版本。
 - Emby 插件在作品详情入口下方单行显示已记录的反应计数，刷新按钮靠右；未知或空计数不显示占位文字。作品详情按来源频道/群组、原消息链接展示。归档条目带 `source_chat_title/source_chat_id/source_message_id/source_message_url` 以及 `reaction_counts/reaction_counts_checked_at`。反应是消息读取时的快照；旧归档可能是 `null`（尚未记录），空数组 `[]` 表示已确认无反应。`POST /archives/<job_id>/<index>/reactions` 需认证、JSON 对象和 CSRF；只读取该作品来源消息、核对频道和消息身份后更新 SQLite，并读回确认。该快照属于可变来源元数据，不改变归档作品的稳定身份或删除版本；刷新后仍可删除同一个作品目录。Telegram 不可用、消息不可访问、身份变化、响应格式不支持或持久化不一致时返回错误，保留先前快照；不获取反应者身份，也不启用后台持续轮询。
 - JobStore 的 payload/snapshot 是 PRIVATE 运行时输入；HTTP jobs/channels/status/downloads/events 递归脱敏。日志中的已知配置值及 password/token/api_hash 等键值会被遮罩。
 
@@ -122,7 +122,7 @@ docker run --rm --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev \
   --user "$(id -u):$(id -g)" \
   -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=/app \
-  -v /vol1/1000/ssd/docker/tg_downloader-dev/source:/app:ro -w /app \
+  -v "$PWD":/app:ro -w /app \
   --entrypoint python telegram-media-organizer:test \
   -m pytest -q --import-mode=importlib tests/organizer_control -p no:cacheprovider
 ```

@@ -17,11 +17,11 @@ manifest = engine.organize("emby", message, {"media-id": "/download/video.mp4"},
 
 - 稳定 ID 是 1..64 位 ASCII `[A-Za-z0-9][A-Za-z0-9_.-]*`，不得修正/规范化传入 ID。文件名是安全 `.py` basename，可用中文。更名不改变 ID。
 - `version` 是**正整数、单调增加**。每次编辑/更名/回退生成新版本。回退恢复历史代码，保留当前名称和文件名；不删除未来历史。
-- 插件字典有 `id,name,filename,version,sha256,updated_at,versions`；`versions` 为 `{version,name,filename,created_at,sha256}` 列表。代码、历史与注册表在 `state_dir/plugins/`。
+- 插件字典有 `id,name,filename,version,sha256,updated_at,versions`；`versions` 为 `{version,name,filename,created_at,sha256}` 列表。活动代码、历史与注册表在 `state_dir/data/plugins/<id>/{settings,state}/`，展示生成物在 `generated/`；旧共享路径经迁移后保留审计副本。详见 [插件包与数据归属](../docs/organizer-plugin-packages.md)。
 - `options.plugin_version` 固定不可变快照；一次运行的 parse 与 plan 使用同一快照，不受期间更新影响。队列应持久化 preview 返回的版本并在实际执行时传回。
 - 编辑器调用 validate 只做 AST 校验，**不执行代码**。不提供未保存代码 preview 参数；先 create/update，或调用方使用独立临时 registry。
-- `state_dir/plugins/scripts/*.py` 可直接编辑：首次观察时校验并记新版本，不静默丢弃改动。非法直接编辑不影响已固定的历史作业，可 rollback 修复。
-- 仓库不携带内置 `emby` 插件脚本。若 state 中已有 `plugins/scripts/emby.py` 但尚未登记，初始化时会校验并采用它；没有外部提供的脚本时，`emby` 不会自动注册。需要 Emby 规则时由管理员通过插件管理界面/API 显式创建或导入。
+- 当前工作规则在插件独立 `settings/` 中：首次观察到有效直接编辑时校验并记新版本，不静默丢弃改动。非法直接编辑不影响已固定的历史作业，可 rollback 修复；旧 `plugins/scripts/` 在迁移后不是活动编辑位置。
+- 仓库携带 Emby 包的接口实现、schema 和资源，但不公开用户私有规则。包可声明本地可选的默认规则；仅初始化缺失规则，绝不覆盖已安装代码。旧未登记工作脚本经验证迁移；没有提供规则的新安装需由管理员显式导入，不伪造已安装状态。
 
 ## 可编辑规则协议
 

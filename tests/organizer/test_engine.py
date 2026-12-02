@@ -302,7 +302,7 @@ class EngineCase(unittest.TestCase):
         )
         self.assertNotEqual(legacy_code, current["code"])
         legacy = self.engine.plugins.update("emby", legacy_code)
-        working_script = self.root / "state/plugins/scripts/emby.py"
+        working_script = self.root / "state/data/plugins/emby/settings/emby.py"
         saved = working_script.read_bytes()
         restarted = OrganizerEngine(self.root / "state")
         restored = restarted.plugins.get("emby")

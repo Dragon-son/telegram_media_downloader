@@ -1,6 +1,6 @@
 # Organizer 插件开发说明
 
-本文只说明可编辑 Organizer 规则的开发合同，不包含任何内置插件脚本、运行时状态或生产配置。
+本文区分受信任插件包与受限可编辑规则，不包含任何私有规则脚本、运行时状态或生产配置。包结构、数据迁移和验收入口见 [插件包与数据归属](organizer-plugin-packages.md)。
 
 ## 1. 规则职责
 
@@ -75,10 +75,10 @@ def plan(message, parsed, options):
 ## 4. 归档展示与产物归属
 
 - 归档条目以稳定 `plugin_id` 选择展示模块；不要根据标题、目录名或字段形状猜所属插件。API 同时提供 `plugin_version` 和 `plugin_data`，历史任务/归档仍按其实际版本展示。
-- 每个受信任的前端插件模块放在 `module/static/organizer/plugins/<plugin-id>/archive-card.js` 与可选 CSS 中，并向公共 renderer registry 注册 `renderCard(item, context)` 和 `renderDetail(item, context)`。卡片函数返回一个 DOM 元素；详情返回 `{kicker, title, nodes}`。
-- `context.ui` 提供安全 DOM、图片/Telegram URL 校验和详情字段助手；`context.actions` 提供宿主验证过的删除与反应刷新操作。插件决定卡片和详情的内容、顺序与布局，并根据 `plugin_data.schema_version` 兼容历史负载；宿主只负责插件查找、分页、认证/API，以及稳定归档身份和安全操作。
+- 受信任插件包放在 `plugins/<plugin-id>/`，通过 `manifest.json` 声明后端、schema、配置字段及前端资源。卡片模块放在包的 `archive-card/`，编辑扩展放在 `editor/`，由宿主按清单动态加载，不再修改公共 HTML 硬编码 Emby 资源。卡片注册 `renderCard(item, context)` 和 `renderDetail(item, context)`；卡片函数返回一个 DOM 元素，详情返回 `{kicker, title, nodes}`。
+- `context.ui` 提供安全 DOM 与 URL 助手；`context.actions` 提供通用归档动作与删除能力。反应计数格式、刷新动作及其展示由插件拥有。插件决定卡片和详情的内容、顺序与布局，并通过自己的 schema/migrations 兼容历史负载；宿主负责插件查找、分页、认证以及稳定归档身份和安全操作。
 - 前端模块是随程序部署的受信任代码，不是 state_dir 中可编辑的 Python 规则；绝不把用户规则代码当 JavaScript 执行。未知插件只显示通用不可用提示并保留安全操作入口。
-- 规则 `plan` 声明 NFO、消息副本、海报和媒体等文件及目录。Organizer 引擎是通用、受约束的文件写入执行器，不替插件选择 Emby 命名或目录布局。既有无 `plugin_id` 的单插件历史条目仅在 API 读取时兼容归属 `emby`，不重写任务历史。
+- 规则 `plan` 声明 NFO、消息副本、海报和媒体等文件及目录。Organizer 引擎是通用、受约束的文件写入执行器，不替插件选择 Emby 命名或目录布局。旧单插件归档的归属兼容由包声明并处理，不在宿主设置 Emby 默认值，也不重写历史任务。
 
 ## 5. 执行边界
 
@@ -108,7 +108,7 @@ def plan(message, parsed, options):
 
 插件 ID 是稳定标识，版本号为单调递增的正整数。创建、编辑、重命名和回退都会产生新的不可变版本；队列任务必须保存预览返回的版本，执行和重试时继续使用该版本，不跟随当前工作脚本漂移。
 
-直接编辑已注册的工作脚本时，注册表在下次读取时校验哈希并自动生成新版本、索引记录和版本快照。不要手动修改索引或版本历史文件。默认规则只在首次缺少对应插件 ID 时植入，不会覆盖已经保存的工作脚本。
+活动工作脚本、用户参数、不可变版本分别保存在 `state_dir/data/plugins/<id>/` 下的 `settings/` 与 `state/`；展示生成物在 `generated/`。旧共享 scripts/versions 经安全迁移后不再作为活动路径。直接编辑当前工作脚本时，注册表下次读取校验哈希并记新版本；默认值只初始化缺失状态，升级不覆盖用户脚本。迁移保持旧版本和队列快照不变，不手工改索引。
 
 ## 8. 验证清单
 
@@ -129,7 +129,7 @@ def plan(message, parsed, options):
 
 公开同步仓库代码时，可以提交下载器、Organizer 引擎、管理层、测试和开发文档等源代码；但不要提交：
 
-- `organizer/defaults/emby.py` 或任何其他内置/已保存的插件脚本；
+- 旧 `organizer/defaults/emby.py`、可选私有 `plugins/emby/defaults/rule.py`，或任何已安装的工作规则与版本快照；
 - `state_dir`、插件注册表、版本快照和任务数据库；
 - 下载缓存、归档媒体、会话、token、密码或本地配置；
 - 生产备份、临时验证输出和含真实频道/用户数据的样例。

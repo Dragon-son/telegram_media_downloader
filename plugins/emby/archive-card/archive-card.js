@@ -5,17 +5,27 @@
   if (!registry) throw new Error('Archive card registry must load before the Emby provider');
 
   function assertSupportedSchema(item) {
-    const data = item.plugin_data && typeof item.plugin_data === 'object' && !Array.isArray(item.plugin_data)
-      ? item.plugin_data : {};
+    const data = pluginData(item);
     const version = data.schema_version === undefined ? 1 : data.schema_version;
     if (version !== 1) throw new Error(`Unsupported Emby archive card schema: ${String(version)}`);
   }
 
+  function pluginData(item) {
+    return item.plugin_data && typeof item.plugin_data === 'object' && !Array.isArray(item.plugin_data)
+      ? item.plugin_data : {};
+  }
+  function field(item, key) {
+    const data = pluginData(item);
+    if (data.card && typeof data.card === 'object' && Object.prototype.hasOwnProperty.call(data.card, key)) return data.card[key];
+    if (data.compatibility && typeof data.compatibility === 'object' && Object.prototype.hasOwnProperty.call(data.compatibility, key)) return data.compatibility[key];
+    return Object.prototype.hasOwnProperty.call(data, key) ? data[key] : item[key];
+  }
+
   function renderReactionRow(item, ui, actions) {
     const row = ui.el('div', 'archive-reaction-row emby-archive-reaction-row');
-    const values = ui.el('span', 'archive-reaction-values');
+    const values = ui.el('span', 'archive-reaction-values emby-archive-reaction-values');
     values.setAttribute('aria-live', 'polite');
-    const counts = (Array.isArray(item.reaction_counts) ? item.reaction_counts : [])
+    const counts = (Array.isArray(field(item, 'reaction_counts')) ? field(item, 'reaction_counts') : [])
       .filter(reaction => reaction && typeof reaction === 'object'
         && Number.isSafeInteger(reaction.count) && reaction.count >= 0)
       .map(reaction => {
@@ -24,7 +34,11 @@
         return label ? `${label} ${reaction.count}` : '';
       }).filter(Boolean);
     values.textContent = counts.join(' · ');
-    row.append(values, actions.reactionRefreshButton(item));
+    const checked = field(item, 'reaction_counts_checked_at');
+    if (checked) values.title = `读取时间：${String(checked)}`;
+    const refresh = actions.actionButton(item, 'refresh_reactions', '刷新反应数量', 'refresh');
+    refresh.classList.add('emby-archive-reaction-refresh');
+    row.append(values, refresh);
     return row;
   }
 
@@ -32,7 +46,7 @@
     assertSupportedSchema(item);
     const card = ui.el('article', 'archive-card emby-archive-card');
     card.dataset.archiveProvider = 'emby';
-    const title = ui.text(item.title, '未命名作品');
+    const title = ui.text(field(item, 'title'), '未命名作品');
     const poster = ui.button('', null, () => actions.openDetail(item), 'poster-button emby-poster-button');
     poster.setAttribute('aria-label', `查看作品：${title}`);
     const fallback = () => {
@@ -40,7 +54,7 @@
       placeholder.append(ui.icon('image'), ui.el('span', '', '暂无可用封面'));
       poster.replaceChildren(placeholder);
     };
-    const url = ui.safePosterURL(item.poster_url);
+    const url = ui.safePosterURL(field(item, 'poster_url'));
     if (url) {
       const image = ui.el('img');
       image.src = url;
@@ -54,9 +68,9 @@
     const copy = ui.el('div', 'archive-copy emby-archive-copy');
     copy.append(
       ui.el('h3', '', title),
-      ui.el('p', 'archive-author emby-archive-author', ui.text(item.author, '未报告作者')),
+      ui.el('p', 'archive-author emby-archive-author', ui.text(field(item, 'author'), '未报告作者')),
     );
-    if (item.plot) copy.append(ui.el('p', 'archive-plot emby-archive-plot', item.plot));
+    if (field(item, 'plot')) copy.append(ui.el('p', 'archive-plot emby-archive-plot', field(item, 'plot')));
     copy.append(ui.button('作品详情 →', null, () => actions.openDetail(item), 'text-link'));
     // The provider owns the reaction row placement and presentation; the host
     // supplies only the safe refresh action and deletion control.
@@ -66,7 +80,7 @@
   }
 
   function sourceMessageLink(item, ui) {
-    const url = ui.safeTelegramURL(item.source_message_url);
+    const url = ui.safeTelegramURL(field(item, 'source_message_url'));
     if (!url) return ui.el('span', 'muted', '暂无可用的消息链接');
     const link = ui.el('a', 'text-link', '打开 Telegram 原消息 ↗');
     link.href = url;
@@ -78,24 +92,30 @@
   function renderDetail(item, { ui, actions }) {
     assertSupportedSchema(item);
     const fields = [
-      ['作者', item.author],
+      ['作者', field(item, 'author')],
       ['归档目录', item.directory],
-      ['来源频道/群组', item.source_chat_title || item.source_chat_id || '未记录'],
+      ['来源频道/群组', field(item, 'source_chat_title') || item.source_chat_title || item.source_chat_id || '未记录'],
       ['消息链接', sourceMessageLink(item, ui)],
-      ['来源任务', item.job_id],
-      ['作品序号', item.index],
+      ['归档 ID', item.archive_id],
     ];
     if (item.plugin_version !== null && item.plugin_version !== undefined) {
       fields.push(['整理规则版本', `v${item.plugin_version}`]);
     }
     const nodes = [
       ui.definition(fields),
-      ui.el('p', 'detail-plot emby-detail-plot', ui.text(item.plot, '暂无简介')),
+      ui.el('p', 'detail-plot emby-detail-plot', ui.text(field(item, 'plot'), '暂无简介')),
       actions.deleteControls(item),
       ui.el('pre', 'detail-data', JSON.stringify(item, null, 2)),
     ];
-    return { kicker: 'Emby 归档', title: ui.text(item.title), nodes };
+    return { kicker: 'Emby 归档', title: ui.text(field(item, 'title')), nodes };
   }
 
-  registry.register('emby', Object.freeze({ renderCard, renderDetail }));
+  function searchText(item) {
+    return ['title', 'author', 'plot'].map(key => {
+      const value = field(item, key);
+      return value === undefined || value === null ? '' : String(value);
+    }).join(' ');
+  }
+
+  registry.register('emby', Object.freeze({ renderCard, renderDetail, searchText }));
 })();

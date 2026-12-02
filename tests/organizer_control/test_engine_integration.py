@@ -60,7 +60,7 @@ class RealEngineHTTPTests(unittest.TestCase):
         self.assertEqual(409, stale.status_code)
         renamed = self.post('/plugins/custom.rule/rename', {'name': '改名', 'filename': 'custom_renamed.py'})
         self.assertEqual('custom.rule', renamed.get_json()['plugin']['id'])
-        self.assertEqual(changed_code, (self.state / 'plugins/scripts/custom_renamed.py').read_text())
+        self.assertEqual(changed_code, (self.state / 'data/plugins/custom.rule/settings/custom_renamed.py').read_text())
         restored = self.post('/plugins/custom.rule/rollback', {'version': 1})
         self.assertEqual(original, restored.get_json()['plugin']['code'])
         self.assertEqual(original, self.engine.plugins.get('custom.rule')['code'])

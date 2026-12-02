@@ -12,9 +12,11 @@ from urllib.parse import parse_qs, urlparse
 
 from .errors import ConflictError, NotFoundError, ValidationError
 from .persistence import atomic_write, blank_secret, is_secret, locked, plain, redact, secret_values
+from organizer.packages import PackageCatalog
+from .plugin_options import channel_options, channel_patch, aliases, legacy_fields
 
 MEDIA_TYPES = ('audio', 'photo', 'video', 'document', 'voice', 'video_note', 'animation', 'sticker')
-RATING_OPTIONS = ('', 'G', 'PG', 'PG-13', 'R', 'NC-17', 'TV-Y', 'TV-Y7', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA')
+
 RESTART_FIELDS = ('api_id', 'api_hash', 'bot_token', 'proxy', 'web_host', 'web_port', 'web_login_secret',
                   'session_file_path', 'max_download_task', 'max_concurrent_transmissions', 'debug_web')
 CHANNEL_SETTINGS = {'chat', 'chat_id', 'last_read_message_id', 'ids_to_retry'}
@@ -211,10 +213,12 @@ def validate_filter(expression):
 
 class ConfigStore:
     yaml: Any
-    def __init__(self, config_path, state_dir=None):
+    def __init__(self, config_path, state_dir=None, *, packages=None, plugin_state_dir=None):
         self.path = Path(config_path).absolute()
         self.config_path = self.path
         self.state_dir = Path(state_dir).absolute() if state_dir else self.path.parent
+        self.packages = packages if packages is not None else PackageCatalog()
+        self.plugin_state_dir = Path(plugin_state_dir).absolute() if plugin_state_dir else self.state_dir / 'organizer-state'
         self.lock_path = self.path.with_name(self.path.name + '.organizer.lock')
         try:
             from ruamel.yaml import YAML
@@ -403,10 +407,16 @@ class ConfigStore:
         result['enabled'] = result.get('enabled', not result.get('disabled', False)) is True and result.get('disabled') is not True
         result['listen'] = result.get('listen', False) is True
         result['organizer'] = result.get('organizer') or ''
-        result.setdefault('rating', '')
-        if not isinstance(result['rating'], str) or result['rating'] not in RATING_OPTIONS:
-            problems.append('rating 无效')
-            result['rating'] = ''
+        try:
+            options = channel_options(result, self.packages, self.plugin_state_dir)
+            result['plugin_options'] = options
+            for key, value in legacy_fields(self.packages).items():
+                result[key] = value
+            result.update(aliases(result['organizer'], options, self.packages))
+        except (ValidationError, ValueError, TypeError) as exc:
+            problems.append(str(exc))
+            result['plugin_options'] = {}
+            result.update(legacy_fields(self.packages))
         result.setdefault('authors', [])
         if not isinstance(result['authors'], list) or any(not isinstance(v, str) for v in result['authors']):
             problems.append('authors 必须是字符串数组')
@@ -482,10 +492,7 @@ class ConfigStore:
             _string(patch['organizer'], 'organizer', 64)
             if patch['organizer'] and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', patch['organizer']):
                 raise ValidationError('无效 organizer id')
-        if 'rating' in patch:
-            _string(patch['rating'], 'rating', 16)
-            if patch['rating'] not in RATING_OPTIONS:
-                raise ValidationError('无效 Emby 评级')
+
         if 'title' in patch:
             _string(patch['title'], 'title', 500)
         if 'output_dir' in patch:
@@ -510,12 +517,10 @@ class ConfigStore:
                 if 'chat_id' not in patch:
                     raise ValidationError('缺少 chat_id')
                 existing = {'id': 'ch_' + uuid.uuid4().hex, 'chat_id': patch['chat_id'], 'enabled': True,
-                            'startup_history_policy': 'explicit_only', 'listen': False, 'organizer': '', 'rating': '',
+                            'startup_history_policy': 'explicit_only', 'listen': False, 'organizer': '', 'plugin_options': {},
                             'authors': [], 'output_dir': '', 'download_filter': '', 'media_types': []}
                 data['chat'].append(existing)
-            effective_organizer = patch.get('organizer', existing.get('organizer', ''))
-            if not effective_organizer:
-                patch['rating'] = ''
+            patch = channel_patch(existing, patch, self.packages, self.plugin_state_dir)
             chat_id = patch.get('chat_id', existing['chat_id'])
             for other in data['chat']:
                 if other['id'] != existing['id'] and str(self._channel(other).get('chat_id')) == str(chat_id):

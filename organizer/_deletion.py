@@ -82,8 +82,11 @@ def _select(fs, index, source_key, reference, item):
     matches = [record for record in manifest['items'] if record.get('key') == item.get('key')]
     if not matches:
         return manifest, None
-    if len(matches) != 1 or matches[0] != {k: v for k, v in item.items()
-                                         if k not in ('archive_deleted', 'deletion_revision')}:
+    # Item display metadata and declared sidecars are not deletion identity.
+    # The committed source/version, stable key, directory and folder revision
+    # authorize the exact target; never compare a mutable card payload here.
+    if len(matches) != 1 or any(matches[0].get(field) != item.get(field)
+                                for field in ('directory', 'relative_directory')):
         raise OrganizerError('Archive item changed; refresh the archive list')
     record = matches[0]
     directory = validate_relative(record['relative_directory'])
@@ -126,7 +129,7 @@ def _journal_directory_identity(journal):
 
 def revision_token(source_key, manifest, item, directory_identity):
     # Bind the selected archive record and folder identity, but deliberately do
-    # not inspect or hash its child files: Emby may create or rewrite sidecars.
+    # not inspect or hash its child files: packages may create or rewrite sidecars.
     return token([source_key, manifest, item['key'], directory_identity])
 
 

@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 from organizer import OrganizerEngine, OrganizerError, PluginExecutionError, PluginTimeoutError, PluginNotFoundError
+from organizer.packages import PackageCatalog
 from organizer._runner import run_rule
 from test_engine import TEXT_PLUGIN
 
@@ -32,7 +33,7 @@ class RuleBoundaryCase(unittest.TestCase):
         self.assertEqual(pinned["items"][0]["directory"], "自定义/笔记")
 
     def test_unsaved_disk_edits_are_adopted_not_overwritten_on_restart(self):
-        working = self.root / "state/plugins/scripts/notes.py"
+        working = self.root / "state/data/plugins/notes/settings/notes.py"
         working.write_text(TEXT_PLUGIN.replace('"自定义"', '"磁盘编辑"'), encoding="utf-8")
         restarted = OrganizerEngine(self.root / "state")
         result = restarted.preview("notes", self.message)
@@ -40,7 +41,15 @@ class RuleBoundaryCase(unittest.TestCase):
         self.assertGreater(result["plugin_version"], 1)
 
     def test_fresh_state_has_no_optional_emby_plugin(self):
-        fresh = OrganizerEngine(self.root / "fresh")
+        packages = self.root / "optional-packages"
+        package = packages / "emby"
+        package.mkdir(parents=True)
+        (package / "manifest.json").write_text(json.dumps({
+            "id": "emby", "default_rule": {
+                "path": "defaults/absent.py", "filename": "emby.py", "name": "Optional rule",
+            },
+        }), encoding="utf-8")
+        fresh = OrganizerEngine(self.root / "fresh", packages=PackageCatalog(packages))
         self.assertEqual([], fresh.plugins.list())
         with self.assertRaises(PluginNotFoundError):
             fresh.plugins.get("emby")
@@ -55,7 +64,7 @@ class RuleBoundaryCase(unittest.TestCase):
 
     def test_invalid_disk_edit_does_not_break_pinned_job_and_rollback_repairs(self):
         current = self.engine.plugins.get("notes")
-        working = self.root / "state/plugins/scripts/notes.py"
+        working = self.root / "state/data/plugins/notes/settings/notes.py"
         working.write_text("import os\n", encoding="utf-8")
         with self.assertRaises(OrganizerError):
             self.engine.preview("notes", self.message)
@@ -116,7 +125,7 @@ class RuleBoundaryCase(unittest.TestCase):
         state_alias.symlink_to(outside, target_is_directory=True)
         with self.assertRaises(OrganizerError):
             OrganizerEngine(state_alias)
-        working = self.root / "state/plugins/scripts/notes.py"
+        working = self.root / "state/data/plugins/notes/settings/notes.py"
         working.unlink()
         target = outside / "script.py"
         target.write_text(TEXT_PLUGIN, encoding="utf-8")
@@ -166,7 +175,7 @@ class RuleBoundaryCase(unittest.TestCase):
     def test_snapshot_digest_is_checked_against_registered_history(self):
         import hashlib
         current = self.engine.plugins.get("notes")
-        path = self.root / "state/plugins/versions/notes" / (str(current["version"]) + ".json")
+        path = self.root / "state/data/plugins/notes/state/versions" / (str(current["version"]) + ".json")
         snapshot = json.loads(path.read_text())
         snapshot["code"] = TEXT_PLUGIN.replace('"自定义"', '"篡改"')
         snapshot["sha256"] = hashlib.sha256(snapshot["code"].encode()).hexdigest()

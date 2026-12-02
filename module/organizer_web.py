@@ -273,6 +273,36 @@ def create_app(service: ManagementService, *, cookie_secure=False):
     def plugin_preview(identifier):
         return jsonify(service.preview(identifier, body()))
 
+    @app.route(PREFIX + '/plugin-packages', methods=['GET'])
+    def plugin_packages():
+        return jsonify(packages=service.plugin_packages())
+
+    @app.route(PREFIX + '/plugin-packages/<identifier>/assets/<path:asset_path>', methods=['GET'])
+    def plugin_package_asset(identifier, asset_path):
+        package = service.plugin_package(identifier)
+        try:
+            asset = package.asset(asset_path)
+        except (ValueError, FileNotFoundError) as exc:
+            raise NotFoundError('插件包资源不存在') from exc
+        response = send_file(asset, conditional=False, max_age=0, etag=False)
+        if asset.suffix.lower() == '.js':
+            response.mimetype = 'text/javascript'
+        elif asset.suffix.lower() == '.css':
+            response.mimetype = 'text/css'
+        else:
+            raise NotFoundError('插件包资源不在允许范围内')
+        return response
+
+    @app.route(PREFIX + '/plugin-packages/<identifier>/settings', methods=['GET', 'PUT'])
+    def plugin_package_settings(identifier):
+        if request.method == 'GET':
+            return jsonify(service.plugin_settings(identifier))
+        value = body()
+        if set(value) != {'options', 'revision'} or not isinstance(value.get('options'), dict):
+            raise ValidationError('插件设置必须包含 options 对象与 revision')
+        spec = {'options': value['options'], 'expected_revision': value['revision']}
+        return jsonify(service.save_plugin_settings(identifier, spec))
+
     @app.route(PREFIX + '/jobs')
     def jobs():
         return jsonify(service.safe(service.list_jobs(status=request.args.get('status') or None,
@@ -302,6 +332,14 @@ def create_app(service: ManagementService, *, cookie_secure=False):
     def refresh_archive_reactions(identifier, index):
         body()
         return jsonify(service.refresh_archive_reactions(identifier, index))
+
+    @app.route(PREFIX + '/archive-items/<archive_id>/actions/<action>', methods=['POST'])
+    def archive_item_action(archive_id, action):
+        return jsonify(service.archive_action(archive_id, action, body()))
+
+    @app.route(PREFIX + '/archive-items/<archive_id>', methods=['DELETE'])
+    def delete_archive_item(archive_id):
+        return jsonify(service.delete_archive_item(archive_id, body()))
 
     @app.route(PREFIX + '/archives/<identifier>/<int:index>', methods=['DELETE'])
     def delete_archive(identifier, index):

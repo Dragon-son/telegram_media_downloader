@@ -53,6 +53,7 @@ lib64
 
 # Private optional organizer rules
 organizer/defaults/emby.py
+plugins/emby/defaults/rule.py
 organizer-state*/
 
 #Downloaded documents

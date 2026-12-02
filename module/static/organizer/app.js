@@ -52,7 +52,6 @@
     events: ['日志', 'ACTIVITY', '查看服务端实际记录的运行事件与错误。'],
   };
   const MEDIA = [['video', '视频'], ['photo', '照片'], ['document', '文档'], ['audio', '音频'], ['animation', '动画'], ['voice', '语音'], ['video_note', '视频消息'], ['sticker', '贴纸']];
-  const RATINGS = ['', 'G', 'PG', 'PG-13', 'R', 'NC-17', 'TV-Y', 'TV-Y7', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA'];
   const JOB_LABELS = { queued: '排队中', running: '运行中', downloading: '下载中', organizing: '整理中', cancelling: '正在取消', cancelled: '已取消', completed: '已完成', skipped: '已跳过', failed: '失败', interrupted: '已中断', unknown: '未知状态' };
   const state = {
     authenticated: false, setup: false, csrf: '', status: null, page: 'overview',
@@ -60,8 +59,11 @@
     errors: {}, pending: {}, serial: {}, jobOffset: 0, jobStatus: '', archiveOffset: 0,
     plugin: null, pluginRequest: 0, pluginBusy: false, settings: null, settingsBusy: false, settingsDirty: false, settingsNeedsRecheck: false, settingsFields: [], restartBusy: false,
     channelId: null, backfillId: null, dialogBaseline: {}, pollTimer: null, refreshInFlight: false,
-    archiveBusy: null, archiveReactionBusy: null, archiveDetailKey: null, expandedGroups: new Set(), retryPending: new Set(), cancelPending: new Set(),
+    packages: null, packageErrors: new Map(), packageRequest: 0, packageLoad: null, sessionEpoch: 0,
+    archiveBusy: null, archiveActionBusy: null, archiveDetailKey: null, expandedGroups: new Set(), retryPending: new Set(), cancelPending: new Set(),
+    channelPluginOptions: {}, channelSourceRecord: {}, channelOptionsOwner: '', packageSettings: null, packageEditor: null, packageEditorError: '', packageSettingsBusy: false,
   };
+  const packageAssetLoads = new Map();
 
   function isObject(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
   function own(object, key) { return Object.prototype.hasOwnProperty.call(object, key); }
@@ -210,6 +212,89 @@
     } finally { clearTimeout(timer); }
   }
 
+  function validPackageId(value) { return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(value); }
+  function validatePackageDescriptor(value) {
+    if (!isObject(value) || !validPackageId(value.id) || typeof value.name !== 'string'
+        || value.api_version !== 1 || value.schema_version !== 1 || !isObject(value.assets)
+        || !Array.isArray(value.assets.scripts) || !Array.isArray(value.assets.styles)) {
+      throw new Error('插件包描述缺少有效 ID、兼容版本或 allowlisted 资源列表。');
+    }
+    for (const asset of [...value.assets.scripts, ...value.assets.styles]) packageAssetURL(value.id, asset);
+    return value;
+  }
+  function packageAssetURL(id, value) {
+    if (typeof value !== 'string' || value.length > 2048) throw new Error('插件包资源 URL 无效。');
+    const url = new URL(value, location.origin);
+    const prefix = `${API}/plugin-packages/${id}/assets/`;
+    const relative = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) : '';
+    if (url.origin !== location.origin || !relative || url.search || url.hash || url.username || url.password
+        || !/^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9][A-Za-z0-9_.-]*)*$/.test(relative)) {
+      throw new Error('插件包资源不在同源 allowlist 路径内。');
+    }
+    return url.href;
+  }
+  function loadPackageAsset(url, kind) {
+    const key = `${kind}:${url}`;
+    if (packageAssetLoads.has(key)) return packageAssetLoads.get(key);
+    const promise = new Promise((resolve, reject) => {
+      const node = document.createElement(kind === 'script' ? 'script' : 'link');
+      if (kind === 'script') { node.src = url; node.async = false; }
+      else { node.rel = 'stylesheet'; node.href = url; }
+      node.onload = () => resolve();
+      node.onerror = () => { node.remove(); reject(new Error(`插件包 ${kind === 'script' ? '脚本' : '样式'}加载失败。`)); };
+      document.head.append(node);
+    }).catch(error => { packageAssetLoads.delete(key); throw error; });
+    packageAssetLoads.set(key, promise);
+    return promise;
+  }
+  async function loadPackageUI(descriptor, epoch) {
+    const id = descriptor.id;
+    try {
+      await Promise.all(descriptor.assets.styles.map(url => loadPackageAsset(packageAssetURL(id, url), 'style')));
+      for (const source of descriptor.assets.scripts) await loadPackageAsset(packageAssetURL(id, source), 'script');
+      if (epoch !== state.sessionEpoch || !state.authenticated) return;
+      state.packageErrors.delete(id);
+    } catch (error) {
+      if (epoch === state.sessionEpoch && state.authenticated) state.packageErrors.set(id, error.message || '插件包资源加载失败。');
+    }
+  }
+  async function loadPackages() {
+    if (!state.authenticated) return [];
+    if (Array.isArray(state.packages)) return state.packages;
+    if (state.packageLoad) return state.packageLoad;
+    const request = ++state.packageRequest, epoch = state.sessionEpoch;
+    state.packageLoad = (async () => {
+      try {
+        const response = await api('/plugin-packages');
+        if (!Array.isArray(response.packages)) throw new Error('插件包 API 缺少 packages 数组。');
+        const descriptors = [], seen = new Set();
+        for (const raw of response.packages) {
+          try {
+            const descriptor = validatePackageDescriptor(raw);
+            if (seen.has(descriptor.id)) throw new Error('插件包 ID 重复。');
+            seen.add(descriptor.id); descriptors.push(descriptor);
+          } catch (error) {
+            if (raw && validPackageId(raw.id)) state.packageErrors.set(raw.id, error.message);
+          }
+        }
+        if (request !== state.packageRequest || epoch !== state.sessionEpoch || !state.authenticated) return [];
+        state.packages = descriptors;
+        await Promise.all(descriptors.map(descriptor => loadPackageUI(descriptor, epoch)));
+        return descriptors;
+      } catch (error) {
+        if (request === state.packageRequest && epoch === state.sessionEpoch && state.authenticated) {
+          state.packageErrors.set('*', error.message || '插件包列表读取失败。');
+          state.packages = [];
+        }
+        return [];
+      } finally {
+        if (request === state.packageRequest) state.packageLoad = null;
+      }
+    })();
+    return state.packageLoad;
+  }
+  function packageFor(id) { return (state.packages || []).find(item => item.id === id) || null; }
+
   function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -321,6 +406,7 @@
     if (!Array.isArray(body[key])) throw new Error(`API /${key} 缺少 ${key} 数组，不能显示实际数据。`);
     if (body[key].some(item => !isObject(item))) throw new Error(`API /${key} 数组含无效记录，无法按合同渲染。`);
     if (['channels', 'plugins', 'jobs'].includes(key) && body[key].some(item => item.id === undefined || item.id === null || item.id === '')) throw new Error(`API /${key} 记录缺少稳定 ID。`);
+    if (key === 'archives' && body.archives.some(item => typeof item.archive_id !== 'string' || !item.archive_id)) throw new Error('API /archives 记录缺少稳定 archive_id。');
     if (['jobs', 'archives'].includes(key) && (!Number.isInteger(body.total) || body.total < body[key].length)) throw new Error(`API /${key} 的 total 与数据不一致。`);
     const groups = key === 'jobs' && body.group_by === 'message' ? body.jobs : key === 'downloads' && own(body, 'message_groups') ? body.message_groups : null;
     if (groups !== null || key === 'downloads' && own(body, 'message_groups')) {
@@ -331,7 +417,7 @@
   async function loadResource(key, { strict = false } = {}) {
     // A deletion owns archive readback until reconciliation completes. Older
     // in-flight GETs are invalidated when it starts, including manual refreshes.
-    if (key === 'archives' && (state.archiveBusy || state.archiveReactionBusy)) return null;
+    if (key === 'archives' && (state.archiveBusy || state.archiveActionBusy)) return null;
     const serial = (state.serial[key] || 0) + 1;
     state.serial[key] = serial;
     state.pending[key] = true;
@@ -400,7 +486,8 @@
     stopPoll();
   }
   function expireSession() {
-    state.authenticated = false; state.csrf = '';
+    state.authenticated = false; state.csrf = ''; state.sessionEpoch += 1;
+    state.packageRequest += 1; state.packageLoad = null; state.packages = null; state.packageErrors.clear();
     document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
     showAuth('会话已过期，请重新登录。此标签页的未保存草稿仍保留。');
   }
@@ -408,7 +495,12 @@
     const body = await api('/status');
     if (typeof body.authenticated !== 'boolean') throw new Error('API /status 缺少 authenticated，无法确认安全会话。');
     state.status = body;
+    const wasAuthenticated = state.authenticated;
     state.authenticated = body.authenticated;
+    if (state.authenticated !== wasAuthenticated) {
+      state.sessionEpoch += 1; state.packageRequest += 1; state.packageLoad = null;
+      state.packages = null; state.packageErrors.clear();
+    }
     state.setup = body.setup_required === true;
     if (typeof body.csrf_token === 'string') state.csrf = body.csrf_token;
     if (!state.authenticated) { showAuth(state.settingsNeedsRecheck ? '管理凭据已提交，请用新密码登录。登录后将重新读取设置以确认结果。' : ''); return false; }
@@ -435,6 +527,7 @@
     setText('boot-message', '正在确认安全会话…');
     try {
       if (!(await refreshStatus())) return;
+      await loadPackages();
       if (state.settingsNeedsRecheck) {
         await loadSettings(); state.settingsNeedsRecheck = false;
         toast('管理会话已恢复，已重新读取脱敏设置，请确认配置。');
@@ -470,6 +563,8 @@
   async function refreshPage({ explicit = false } = {}) {
     if (!state.authenticated || document.hidden) return;
     const page = state.page;
+    await loadPackages();
+    if (!state.authenticated || state.page !== page) return;
     const resources = { overview: ['channels', 'downloads', 'overviewJobs', 'archives', 'events'], channels: ['channels', 'plugins'], downloads: ['downloads', 'jobs'], archives: ['archives'], plugins: ['plugins'], settings: [], events: ['events'] }[page];
     const work = resources.map(key => loadResource(key));
     if (page === 'settings' && !state.settingsBusy && (!state.settings || explicit)) {
@@ -570,19 +665,99 @@
     if (selected && !options.some(option => option.value === selected)) options.push(new Option(`${selected}（当前插件未在列表中）`, selected));
     select.replaceChildren(...options); select.value = selected; syncChannelPlugin();
   }
+  function channelFields(pluginId) {
+    const descriptor = packageFor(pluginId);
+    return descriptor && Array.isArray(descriptor.channel_fields) ? descriptor.channel_fields : [];
+  }
+  function renderChannelPluginFields(pluginId, channel = {}) {
+    const target = $('channel-plugin-fields');
+    target.replaceChildren();
+    const fields = channelFields(pluginId);
+    const packageError = state.packageErrors.get(pluginId);
+    if (!fields.length) {
+      target.hidden = true;
+      if (pluginId && packageError) {
+        target.hidden = false;
+        target.append(el('p', 'field-help full-span', `此插件包界面不可用：${packageError}。其余任务字段仍可编辑。`));
+      }
+      return;
+    }
+    target.hidden = false;
+    for (const [index, field] of fields.entries()) {
+      if (!isObject(field) || typeof field.key !== 'string' || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(field.key)
+          || ['__proto__', 'prototype', 'constructor'].includes(field.key) || typeof field.label !== 'string') continue;
+      const fieldType = field.type;
+      if (!['select', 'text', 'number', 'checkbox', 'textarea'].includes(fieldType)) continue;
+      const wrapper = el('div', 'field full-span');
+      const id = `channel-plugin-field-${index}`;
+      const label = el('label', '', field.label); label.htmlFor = id;
+      const savedOptions = isObject(channel.plugin_options) ? channel.plugin_options : {};
+      let value = own(savedOptions, field.key) ? savedOptions[field.key] : undefined;
+      if (value === undefined && typeof field.legacy_key === 'string' && own(channel, field.legacy_key)) value = channel[field.legacy_key];
+      if (value === undefined) value = field.default;
+      let input;
+      if (fieldType === 'select') {
+        input = el('select');
+        const choices = Array.isArray(field.options) ? field.options : [];
+        for (const option of choices) {
+          if (!isObject(option) || !['string', 'number'].includes(typeof option.value) || typeof option.label !== 'string') continue;
+          input.append(new Option(option.label, String(option.value)));
+        }
+        if (value !== undefined && value !== null && !choices.some(option => isObject(option) && String(option.value) === String(value))) {
+          input.append(new Option(`${String(value)}（当前值）`, String(value)));
+        }
+        if (value !== undefined && value !== null) input.value = String(value);
+      } else if (fieldType === 'textarea') {
+        input = el('textarea'); input.rows = 3; input.value = value === undefined || value === null ? '' : String(value);
+      } else {
+        input = el('input');
+        if (fieldType === 'checkbox') { input.type = 'checkbox'; input.checked = value === true; }
+        else { input.type = fieldType; input.value = value === undefined || value === null ? '' : String(value); }
+      }
+      input.id = id; input.dataset.channelFieldKey = field.key;
+      if (fieldType === 'checkbox') label.append(input);
+      wrapper.append(label, ...(fieldType === 'checkbox' ? [] : [input]));
+      if (typeof field.help === 'string' && field.help) wrapper.append(el('p', 'field-help', field.help));
+      target.append(wrapper);
+    }
+  }
   function syncChannelPlugin() {
     const active = !!$('channel-plugin').value;
     $('channel-authors').disabled = !active;
-    const rating = $('channel-rating');
-    rating.disabled = !active;
-    if (!active) rating.value = '';
+    const pluginId = $('channel-plugin').value;
+    if (state.channelOptionsOwner !== pluginId) {
+      state.channelPluginOptions = {};
+      state.channelSourceRecord = {};
+      state.channelOptionsOwner = pluginId;
+    }
+    renderChannelPluginFields(pluginId, { ...state.channelSourceRecord, plugin_options: state.channelPluginOptions });
     setText('channel-plugin-help', active ? '先解析完整媒体组，再根据文案作者白名单过滤与下载。' : '不整理时沿用原下载逻辑，作者白名单不参与过滤。');
+  }
+  function channelPluginOptions() {
+    const pluginId = $('channel-plugin').value;
+    const result = isObject(state.channelPluginOptions) ? { ...state.channelPluginOptions } : {};
+    for (const field of channelFields(pluginId)) {
+      if (!isObject(field) || typeof field.key !== 'string') continue;
+      const input = [...$('channel-plugin-fields').querySelectorAll('[data-channel-field-key]')]
+        .find(node => node.dataset.channelFieldKey === field.key);
+      if (!input) continue;
+      if (field.type === 'checkbox') result[field.key] = input.checked;
+      else if (field.type === 'number') {
+        if (input.value === '') { result[field.key] = ''; continue; }
+        const value = Number(input.value);
+        if (!Number.isFinite(value)) throw new Error(`${field.label || field.key} 必须是有效数字。`);
+        result[field.key] = value;
+      } else result[field.key] = input.value;
+    }
+    return result;
   }
   function channelPayload() {
     const organizer = $('channel-plugin').value;
-    return { chat_id: $('channel-chat').value.trim(), title: $('channel-title').value.trim(), enabled: $('channel-enabled').checked, listen: $('channel-listen').checked, organizer, ...(organizer ? { rating: $('channel-rating').value } : {}), authors: parseList($('channel-authors').value), output_dir: $('channel-output').value.trim(), download_filter: $('channel-filter').value, media_types: [...$('channel-media').querySelectorAll('input:checked')].map(node => node.value) };
+    const pluginOptions = organizer ? channelPluginOptions() : {};
+    return { chat_id: $('channel-chat').value.trim(), title: $('channel-title').value.trim(), enabled: $('channel-enabled').checked, listen: $('channel-listen').checked, organizer, ...(organizer ? { plugin_options: pluginOptions } : {}), authors: parseList($('channel-authors').value), output_dir: $('channel-output').value.trim(), download_filter: $('channel-filter').value, media_types: [...$('channel-media').querySelectorAll('input:checked')].map(node => node.value) };
   }
   async function openChannel(channel = null) {
+    await loadPackages();
     if (!state.data.plugins || state.errors.plugins) await loadResource('plugins', { strict: true });
     if (!state.authenticated) throw new Error('会话已失效，请重新登录。');
     state.channelId = channel ? String(channel.id) : null;
@@ -599,9 +774,10 @@
     $('channel-media').replaceChildren(...available.map(([key, label]) => {
       const node = el('label', 'check-label'); const checkbox = el('input'); checkbox.type = 'checkbox'; checkbox.value = key; checkbox.checked = types.includes(key); node.append(checkbox, el('span', '', label)); return node;
     }));
+    state.channelPluginOptions = isObject(channel && channel.plugin_options) ? { ...channel.plugin_options } : {};
+    state.channelSourceRecord = channel || {};
+    state.channelOptionsOwner = channel && channel.organizer || '';
     fillPluginSelect(channel && channel.organizer || '');
-    const rating = $('channel-rating');
-    rating.value = channel && channel.organizer && RATINGS.includes(channel.rating || '') ? channel.rating || '' : '';
     syncChannelPlugin();
     formError('channel-error', ''); state.dialogBaseline['channel-dialog'] = JSON.stringify(channelPayload());
     $('channel-dialog').showModal();
@@ -612,7 +788,7 @@
     if (!channel) throw new Error('保存请求已返回，但重新读取时未找到该稳定任务 ID。请刷新确认。');
     for (const [key, value] of Object.entries(expected)) {
       if (['enabled', 'listen', 'organizer'].includes(key) && !deepEqual(channel[key] || (key === 'organizer' ? '' : false), value)) throw new Error(`任务字段 ${key} 的读回值不一致，请刷新确认。`);
-      if (key === 'rating' && !deepEqual(channel.rating, value)) throw new Error('任务字段 rating 的读回值不一致，请刷新确认。');
+      if (key === 'plugin_options' && !deepEqual(channel.plugin_options || {}, value)) throw new Error('任务字段 plugin_options 的读回值不一致，请刷新确认。');
     }
     return channel;
   }
@@ -953,33 +1129,35 @@
   }
   function archiveProviderId(item) {
     return typeof item.plugin_id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(item.plugin_id)
-      ? item.plugin_id : 'emby';
+      ? item.plugin_id : null;
   }
   function archiveCardContext() {
     const ui = Object.freeze({
       el, button, icon, text: printable,
       safePosterURL: value => safePosterURL(value, location.origin),
       safeTelegramURL,
+      parseObject,
       definition: items => { const target = el('div'); definition(target, items); return target; },
     });
     const actions = Object.freeze({
       openDetail: archiveDetail,
       deleteControls: archiveDeleteControls,
-      reactionRefreshButton: item => {
-        const refresh = button('', 'refresh', node => run(node, () => refreshArchiveReactions(item)), 'icon-button archive-reaction-refresh');
-        refresh.setAttribute('aria-label', '刷新反应数量');
-        refresh.title = '重新读取这条 Telegram 消息的反应数量';
-        refresh.disabled = !!state.archiveReactionBusy || !!state.archiveBusy;
-        return refresh;
+      actionButton: (item, action, label, iconName) => {
+        const node = button('', iconName, buttonNode => run(buttonNode, () => performArchiveAction(item, action, {})), 'icon-button archive-plugin-action');
+        node.setAttribute('aria-label', label); node.title = label;
+        node.disabled = !!state.archiveActionBusy || !!state.archiveBusy || !!state.errors.archives;
+        return node;
       },
+      performArchiveAction,
     });
     return { ui, actions };
   }
   function archiveProviderFallback(item, pluginId, detail = false) {
-    const message = `「${pluginId}」插件的归档界面无法显示此记录；归档记录仍保留。`;
+    const label = pluginId || '未知插件';
+    const message = state.packageErrors.get(label) || `「${label}」没有可用的归档界面；归档记录仍保留。`;
     if (detail) {
-      setText('detail-kicker', `归档插件 · ${pluginId}`);
-      setText('detail-title', printable(item.title));
+      setText('detail-kicker', `归档插件 · ${label}`);
+      setText('detail-title', '归档记录');
       $('detail-body').replaceChildren(
         el('p', 'field-help', message), archiveDeleteControls(item),
         el('pre', 'detail-data', JSON.stringify(item, null, 2)),
@@ -987,11 +1165,12 @@
       return;
     }
     const card = el('article', 'archive-provider-fallback');
-    card.append(el('h3', '', printable(item.title, '未命名作品')), el('p', 'field-help', message), archiveDeleteControls(item));
+    card.append(el('h3', '', `归档记录 · ${printable(item.archive_id)}`), el('p', 'field-help', message), archiveDeleteControls(item));
     return card;
   }
   function renderArchiveCard(item) {
     const pluginId = archiveProviderId(item);
+    if (!pluginId || state.packageErrors.has(pluginId)) return archiveProviderFallback(item, pluginId);
     const renderer = window.OrganizerArchiveCardPlugins?.get(pluginId);
     if (!renderer) return archiveProviderFallback(item, pluginId);
     try {
@@ -1005,59 +1184,72 @@
     if (!resourceReady('archives', target)) { $('archives-pagination').replaceChildren(); return; }
     const body = state.data.archives;
     const query = $('archive-search').value.trim().toLocaleLowerCase();
-    const items = body.archives.filter(item => `${printable(item.title, '')} ${printable(item.author, '')}`.toLocaleLowerCase().includes(query));
+    const items = body.archives.filter(item => {
+      if (!query) return true;
+      const pluginId = archiveProviderId(item), renderer = pluginId && window.OrganizerArchiveCardPlugins?.get(pluginId);
+      let text = `${printable(item.plugin_id, '')} ${printable(item.archive_id, '')}`;
+      try { if (renderer && typeof renderer.searchText === 'function') text = renderer.searchText(item) || ''; } catch (_) { text = ''; }
+      return String(text).toLocaleLowerCase().includes(query);
+    });
     setText('archive-summary', `共 ${body.total} 部作品${query ? ` · 当前页匹配 ${items.length} 部` : ''}`);
     if (!items.length) empty(target, query ? '当前页没有匹配的作品' : '作品库还是空的', query ? '请尝试其他关键词或切换页面。' : '启用整理插件后，完整发布的作品将出现在这里；普通下载文件不会被当作归档作品。', 'archive');
     else target.replaceChildren(...items.map(renderArchiveCard));
     renderPagination($('archives-pagination'), body.total, state.archiveOffset, body.archives.length, ARCHIVE_SIZE, offset => { state.archiveOffset = offset; void loadResource('archives'); });
-    if (state.archiveBusy) $('archives-pagination').querySelectorAll('button').forEach(node => { node.disabled = true; });
+    if (state.archiveBusy || state.archiveActionBusy) $('archives-pagination').querySelectorAll('button').forEach(node => { node.disabled = true; });
   }
-  function archiveKey(item) { return JSON.stringify([item.job_id, item.index]); }
+  function archiveKey(item) { return item && typeof item.archive_id === 'string' && item.archive_id ? item.archive_id : null; }
   function archiveDeleteReason(item) {
     if (item.deletable !== true) return printable(item.deletion_reason, '兼容记录：作品文件夹不存在或路径不安全，不可删除。');
     if (typeof item.deletion_revision !== 'string' || !/^[0-9a-f]{64}$/.test(item.deletion_revision)) return '缺少有效删除版本令牌（revision），请重新读取；仍缺少时不可安全删除。';
-    if (typeof item.job_id !== 'string' || !item.job_id || !Number.isSafeInteger(item.index) || item.index < 0) return '缺少有效的任务 ID / 作品序号，不可安全删除。';
+    if (!archiveKey(item)) return '缺少稳定归档 ID，不可安全删除。';
     return '';
   }
   function archiveDeleteControls(item) {
     const actions = el('div', 'archive-delete-controls');
     const reason = archiveDeleteReason(item);
     const node = button(state.archiveBusy === archiveKey(item) ? '正在删除并核对…' : '删除记录及本地整理文件', 'trash', node => run(node, () => deleteArchive(item)), 'button small danger archive-delete');
-    node.disabled = !!reason || !!state.archiveBusy || !!state.archiveReactionBusy || !!state.errors.archives;
+    node.disabled = !!reason || !!state.archiveBusy || !!state.archiveActionBusy || !!state.errors.archives;
     if (state.archiveBusy === archiveKey(item)) node.setAttribute('aria-busy', 'true');
     if (reason) node.title = reason;
     actions.append(node);
     if (reason) actions.append(el('p', 'field-help', reason));
     return actions;
   }
-  async function reconcileArchiveDeletion(selected) {
-    // Read every page: absence on just the old page is not proof of deletion
-    // when concurrent additions or removals shift the pagination boundary.
-    const identities = new Set(), records = []; let total = null, present = false;
+  async function readAllArchiveRows() {
+    const identities = new Set(), records = []; let total = null;
     for (let offset = 0; total === null || offset < total; offset += ARCHIVE_VERIFY_SIZE) {
       const body = validateCollection('archives', await api(`/archives?${new URLSearchParams({ limit: ARCHIVE_VERIFY_SIZE, offset })}`));
       if ((total !== null && body.total !== total) || body.archives.length !== Math.min(ARCHIVE_VERIFY_SIZE, Math.max(0, body.total - offset))) throw new Error('归档 total / 分页在核对期间发生变化，请重新读取确认；不能确认删除结果。');
       total = body.total;
       for (const item of body.archives) {
         const key = archiveKey(item);
+        if (!key) throw new Error('归档记录缺少稳定 archive_id，不能安全读回。');
         if (identities.has(key)) throw new Error('归档分页出现重复记录，列表可能正在变化，不能确认删除结果。请重新读取核对。');
         identities.add(key); records.push(item);
       }
-      const match = body.archives.find(item => archiveKey(item) === archiveKey(selected) || selected.directory && item.directory === selected.directory);
-      if (match) present = true;
     }
+    return { records, total: total || 0 };
+  }
+  function updateArchiveSnapshot(records, total) {
     state.archiveOffset = total ? Math.min(state.archiveOffset, Math.floor((total - 1) / ARCHIVE_SIZE) * ARCHIVE_SIZE) : 0;
     state.data.archives = { archives: records.slice(state.archiveOffset, state.archiveOffset + ARCHIVE_SIZE), total };
     delete state.errors.archives;
-    return { present, records };
+  }
+  async function reconcileArchiveDeletion(selected) {
+    // Read every page: absence on just the old page is not proof of deletion
+    // when concurrent additions or removals shift the pagination boundary.
+    const snapshot = await readAllArchiveRows();
+    const present = snapshot.records.some(item => archiveKey(item) === archiveKey(selected));
+    updateArchiveSnapshot(snapshot.records, snapshot.total);
+    return { present, records: snapshot.records };
   }
   async function deleteArchive(item) {
-    if (state.archiveBusy || state.archiveReactionBusy) return;
+    if (state.archiveBusy || state.archiveActionBusy) return;
     const reason = archiveDeleteReason(item);
     if (reason) throw new Error(reason);
     const latest = (collection('archives') || []).find(entry => archiveKey(entry) === archiveKey(item));
     if (state.errors.archives || !latest || latest.deletion_revision !== item.deletion_revision || archiveDeleteReason(latest)) throw new Error('作品记录已变化或未能重新核实，请刷新作品列表后再删除。');
-    if (!window.confirm(`删除记录及本地整理文件？\n\n作品：${printable(item.title, '未命名作品')}\n目录：${printable(item.directory)}\n\n仅删除这一项作品的归档记录及其本地整理文件，不可撤销。\n不会删除同消息的兄弟作品、原下载缓存或 Telegram 消息。`)) return;
+    if (!window.confirm(`删除记录及本地整理文件？\n\n归档 ID：${printable(item.archive_id)}\n目录：${printable(item.directory)}\n\n仅删除这一项作品的归档记录及其本地整理文件，不可撤销。\n不会删除同消息的其他作品、原下载缓存或 Telegram 消息。`)) return;
     state.archiveBusy = archiveKey(item);
     state.serial.archives = (state.serial.archives || 0) + 1; state.pending.archives = false;
     renderArchives();
@@ -1065,7 +1257,7 @@
     let requestError = null, verification = null;
     try {
       try {
-        await api(`/archives/${encodeURIComponent(item.job_id)}/${item.index}`, { method: 'DELETE', body: { delete_files: true, expected_revision: item.deletion_revision } });
+        await api(`/archive-items/${encodeURIComponent(item.archive_id)}`, { method: 'DELETE', body: { delete_files: true, expected_revision: item.deletion_revision } });
       } catch (error) { requestError = error; }
       try { verification = await reconcileArchiveDeletion(item); }
       catch (error) {
@@ -1075,7 +1267,7 @@
       if (!verification.present && $('detail-dialog').open && state.archiveDetailKey === archiveKey(item)) { $('detail-dialog').close(); state.archiveDetailKey = null; }
       if (requestError) throw new Error(`${requestError.message}；已刷新核对：${verification.present ? '列表仍包含所选作品。' : '所选作品已不在归档列表中，请核对本地目录，不要重复提交。'}`);
       if (verification.present) throw new Error('删除请求已返回，但刷新核对后所选作品仍在归档列表中；未确认删除，请检查后再操作。');
-      toast(`已删除「${printable(item.title)}」的记录及本地整理文件，并重新读取确认。其他作品、原下载缓存和 Telegram 消息均不受影响。`);
+      toast(`归档记录 ${printable(item.archive_id)} 已删除，并通过完整列表读回确认。`);
     } finally {
       state.archiveBusy = null; renderArchives();
       if ($('detail-dialog').open && state.archiveDetailKey) {
@@ -1091,36 +1283,28 @@
     setText('detail-kicker', kicker); setText('detail-title', printable(title));
     const pre = el('pre', 'detail-data', JSON.stringify(value, null, 2)); $('detail-body').replaceChildren(pre); $('detail-dialog').showModal();
   }
-  async function refreshArchiveReactions(item) {
-    if (state.archiveReactionBusy || state.archiveBusy) return;
+  async function performArchiveAction(item, action, body = {}) {
     const key = archiveKey(item);
-    state.archiveReactionBusy = key;
-    state.serial.archives = (state.serial.archives || 0) + 1;
-    state.pending.archives = false;
-    let updated = null;
+    if (!key) throw new Error('所选作品缺少稳定 archive_id，无法执行插件操作。');
+    if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(action) || !isObject(body)) throw new Error('插件归档操作参数无效。');
+    if (state.archiveActionBusy || state.archiveBusy) return;
+    state.archiveActionBusy = key;
+    state.serial.archives = (state.serial.archives || 0) + 1; state.pending.archives = false;
+    renderArchives();
     try {
-      const body = await api(`/archives/${encodeURIComponent(item.job_id)}/${item.index}/reactions`, { method: 'POST', body: {} });
-      if (body.job_id !== item.job_id || body.index !== item.index
-          || !Array.isArray(body.reaction_counts)
-          || typeof body.reaction_counts_checked_at !== 'string'
-          || typeof body.source_chat_title !== 'string') {
-        throw new Error('反应刷新接口读回的作品身份或数据格式不一致。');
-      }
-      updated = { ...item,
-        source_chat_title: body.source_chat_title,
-        source_chat_id: body.source_chat_id,
-        source_message_id: body.source_message_id,
-        source_message_url: body.source_message_url,
-        reaction_counts: body.reaction_counts,
-        reaction_counts_checked_at: body.reaction_counts_checked_at };
-      const listing = state.data.archives;
-      if (listing && Array.isArray(listing.archives)) {
-        const index = listing.archives.findIndex(entry => archiveKey(entry) === key);
-        if (index >= 0) listing.archives[index] = { ...listing.archives[index], ...updated };
-      }
-      toast('已读取并保存这条消息的最新反应数量。');
+      const response = await api(`/archive-items/${encodeURIComponent(key)}/actions/${encodeURIComponent(action)}`, { method: 'POST', body });
+      const returned = response.entry || response.archive_entry || response.archive || response.archive_item || response;
+      if (!isObject(returned) || archiveKey(returned) !== key) throw new Error('插件操作已返回，但作品 ID 不一致，未确认结果。');
+      const snapshot = await readAllArchiveRows();
+      const latest = snapshot.records.find(entry => archiveKey(entry) === key);
+      if (!latest) throw new Error('插件操作已返回，但完整归档列表未读到目标作品。');
+      updateArchiveSnapshot(snapshot.records, snapshot.total);
+      if (!deepEqual(returned, latest)) throw new Error('插件操作返回值与归档列表读回不一致，未确认结果。');
+      if ($('detail-dialog').open && state.archiveDetailKey === key) archiveDetail(latest);
+      toast('插件操作已完成，并通过归档列表读回确认。');
+      return latest;
     } finally {
-      state.archiveReactionBusy = null;
+      state.archiveActionBusy = null;
       if (state.page === 'archives') renderArchives();
     }
   }
@@ -1129,13 +1313,14 @@
     const pluginId = archiveProviderId(item);
     const renderer = window.OrganizerArchiveCardPlugins?.get(pluginId);
     let view = null;
-    try { if (renderer) view = renderer.renderDetail(item, archiveCardContext()); } catch (_) { view = null; }
+    if (state.packageErrors.has(pluginId)) view = null;
+    try { if (renderer && !state.packageErrors.has(pluginId)) view = renderer.renderDetail(item, archiveCardContext()); } catch (_) { view = null; }
     if (!view || typeof view.kicker !== 'string' || !Array.isArray(view.nodes)
         || view.nodes.some(node => !(node instanceof Node) || node.nodeType !== 1)) {
       archiveProviderFallback(item, pluginId, true);
     } else {
       setText('detail-kicker', view.kicker);
-      setText('detail-title', printable(view.title, item.title));
+      setText('detail-title', printable(view.title, '归档记录'));
       $('detail-body').replaceChildren(...view.nodes);
     }
     if (!$('detail-dialog').open) $('detail-dialog').showModal();
@@ -1154,20 +1339,70 @@
     }));
   }
   function pluginSnapshot() { return { id: $('plugin-id').value.trim(), name: $('plugin-name').value.trim(), filename: $('plugin-filename').value.trim(), code: $('plugin-code').value }; }
-  function pluginDirty() { return !!state.plugin && !deepEqual(pluginSnapshot(), state.plugin.base); }
+  function pluginDirty() { return !!state.plugin && (!deepEqual(pluginSnapshot(), state.plugin.base) || !!state.packageEditor?.isDirty?.()); }
   function updatePluginDirty() {
     const dirty = pluginDirty();
     $('plugin-dirty').hidden = !dirty; $('plugin-nav-dirty').hidden = !dirty;
     if (state.plugin) setText('plugin-editor-title', state.plugin.isNew ? '创建整理插件' : state.plugin.record.name || '脚本编辑器');
   }
-  function confirmPluginLoss(message = '切换插件会丢弃未保存的脚本、名称或文件名，是否继续？') { return !pluginDirty() || window.confirm(message); }
+  function confirmPluginLoss(message = '切换插件会丢弃未保存的脚本、名称、文件名或包设置，是否继续？') { return !pluginDirty() || window.confirm(message); }
   function pluginRecord(body, expectedId) {
     const record = isObject(body.plugin) ? body.plugin : body;
     if (!isObject(record) || typeof record.code !== 'string' || record.id === undefined || record.version === undefined) throw new Error('插件 API 缺少 id / code / version，无法安全更新编辑器。');
     if (expectedId !== undefined && String(record.id) !== String(expectedId)) throw new Error('插件读回的稳定 ID 不一致，已停止更新编辑器。');
     return record;
   }
-  function applyPlugin(record, { isNew = false, preserve = {} } = {}) {
+  function validatePackageSettings(body, expectedId) {
+    if (!isObject(body) || body.plugin_id !== expectedId || !isObject(body.options) || !own(body, 'revision')) throw new Error('插件设置 API 缺少匹配的 plugin_id / options / revision。');
+    assertSafeKeys(body.options);
+    return body;
+  }
+  function packageEditorFor(id) { return window.OrganizerPackageEditorPlugins?.get(id) || null; }
+  function renderPackageEditor() {
+    const target = $('plugin-package-editor');
+    target.replaceChildren(); state.packageEditor = null;
+    if (!state.plugin || state.plugin.isNew) { target.hidden = true; return; }
+    const descriptor = packageFor(state.plugin.record.id), editor = packageEditorFor(state.plugin.record.id);
+    if (!descriptor || !editor || state.packageErrors.has(descriptor.id)) { target.hidden = true; return; }
+    target.hidden = false;
+    if (!state.packageSettings) {
+      target.append(el('p', 'form-error', state.packageEditorError || '无法读取包默认参数；为避免覆盖未知版本，包编辑器已停用。'));
+      return;
+    }
+    state.packageEditor = editor.renderEditor({
+      container: target, packageInfo: descriptor, settings: state.packageSettings,
+      ui: Object.freeze({ el, button, parseObject }),
+      error: state.packageEditorError,
+      onChange: updatePluginDirty,
+      onSave: savePackageSettings,
+    });
+  }
+  async function readPackageSettings(id) {
+    await loadPackages();
+    const editor = packageEditorFor(id), descriptor = packageFor(id);
+    if (!editor || !descriptor) return { value: null, error: '' };
+    try { return { value: validatePackageSettings(await api(`/plugin-packages/${encodeURIComponent(id)}/settings`), id), error: '' }; }
+    catch (error) { return { value: null, error: error.message || '无法读取插件包设置。' }; }
+  }
+  async function savePackageSettings(options) {
+    if (state.packageSettingsBusy) throw new Error('插件包设置正在保存，请稍后重试。');
+    if (!state.plugin || state.plugin.isNew || !state.packageSettings) throw new Error('未能读取当前插件包设置与版本，不能安全保存。');
+    const id = state.plugin.record.id, epoch = state.sessionEpoch;
+    assertSafeKeys(options);
+    state.packageSettingsBusy = true;
+    try {
+      const result = validatePackageSettings(await api(`/plugin-packages/${encodeURIComponent(id)}/settings`, {
+        method: 'PUT', body: { options, revision: state.packageSettings.revision },
+      }), id);
+      const readback = validatePackageSettings(await api(`/plugin-packages/${encodeURIComponent(id)}/settings`), id);
+      if (epoch !== state.sessionEpoch || !state.authenticated || !state.plugin || state.plugin.record.id !== id) throw new Error('保存期间会话或所选插件已变化。');
+      if (!deepEqual(result.options, options) || !deepEqual(readback.options, options) || !deepEqual(result.options, readback.options)
+          || !deepEqual(result.revision, readback.revision)) throw new Error('插件包设置已提交，但读回值或修订版本不一致；草稿已保留。');
+      state.packageSettings = readback; state.packageEditorError = '';
+      return readback;
+    } finally { state.packageSettingsBusy = false; updatePluginDirty(); }
+  }
+  function applyPlugin(record, { isNew = false, preserve = {}, preservePackageEditor = false } = {}) {
     state.plugin = { record, isNew, base: { id: String(record.id || ''), name: record.name || '', filename: record.filename || '', code: record.code || '' } };
     const values = { ...state.plugin.base, ...preserve };
     for (const [key, value] of Object.entries(values)) $(`plugin-${key}`).value = value;
@@ -1181,24 +1416,31 @@
     $('plugin-rollback-version').value = '';
     const versions = record.versions || record.version_history || record.history;
     setText('plugin-version-history', Array.isArray(versions) ? `已知历史版本：${versions.map(v => typeof v === 'object' ? v.version : v).join('、')}` : '输入已有历史版本号。不存在的版本会由服务端明确返回错误。');
+    if (!preservePackageEditor) renderPackageEditor();
     updatePluginDirty(); renderPlugins();
   }
   async function selectPlugin(id) {
-    if (state.pluginBusy) throw new Error('插件正在保存，请稍后再切换。');
+    if (state.pluginBusy || state.packageSettingsBusy) throw new Error('插件正在保存，请稍后再切换。');
     if (state.plugin && !state.plugin.isNew && String(state.plugin.record.id) === String(id)) return;
     if (!confirmPluginLoss()) return;
+    await loadPackages();
     const before = state.plugin ? pluginSnapshot() : null;
     const serial = ++state.pluginRequest;
-    const record = pluginRecord(await api(`/plugins/${encodeURIComponent(id)}`), id);
+    const [recordResponse, settingsResult] = await Promise.all([
+      api(`/plugins/${encodeURIComponent(id)}`), readPackageSettings(id),
+    ]);
+    const record = pluginRecord(recordResponse, id);
     if (serial !== state.pluginRequest) return;
     if (!state.authenticated) return;
     if (before && !deepEqual(before, pluginSnapshot()) && !window.confirm('读取插件期间编辑内容发生了变化。仍要切换并放弃这些修改吗？')) return;
+    state.packageSettings = settingsResult.value; state.packageEditorError = settingsResult.error;
     applyPlugin(record); formError('plugin-error', ''); $('plugin-validation').hidden = true; $('preview-result').hidden = true;
   }
   function newPlugin() {
-    if (state.pluginBusy) { toast('插件正在保存，请稍后再新建。', true); return; }
+    if (state.pluginBusy || state.packageSettingsBusy) { toast('插件正在保存，请稍后再新建。', true); return; }
     if (!confirmPluginLoss('新建插件会丢弃当前未保存的修改，是否继续？')) return;
     state.pluginRequest += 1;
+    state.packageSettings = null; state.packageEditorError = '';
     applyPlugin({ id: '', name: '', filename: '', code: '', version: null }, { isNew: true });
     formError('plugin-error', ''); $('plugin-validation').hidden = true; $('preview-result').hidden = true; $('plugin-id').focus();
   }
@@ -1224,7 +1466,7 @@
       await api(create ? '/plugins' : `/plugins/${encodeURIComponent(draft.id)}`, { method: create ? 'POST' : 'PUT', body: create ? draft : { code: draft.code, expected_version: expectedVersion } });
       const record = pluginRecord(await api(`/plugins/${encodeURIComponent(draft.id)}`), draft.id);
       if (record.code !== draft.code) throw new Error('保存请求已返回，但读回脚本与本次内容不同。草稿已保留，请检查版本冲突。');
-      applyPlugin(record, { preserve: create ? {} : { name: draft.name, filename: draft.filename } });
+      applyPlugin(record, { preserve: create ? {} : { name: draft.name, filename: draft.filename }, preservePackageEditor: !create });
       await loadResource('plugins', { strict: true });
       toast(pluginDirty() ? `脚本已保存为 v${record.version}；名称或文件名尚未应用，请使用「应用重命名」。` : `插件已保存 · v${record.version}。`);
     } finally { lockPlugin(false); }
@@ -1239,7 +1481,7 @@
       await api(`/plugins/${encodeURIComponent(id)}/rename`, { method: 'POST', body: { name: draft.name, filename: draft.filename } });
       const record = pluginRecord(await api(`/plugins/${encodeURIComponent(id)}`), id);
       if (record.name !== draft.name || record.filename !== draft.filename) throw new Error('重命名后的读回值不一致，请刷新确认；当前脚本草稿仍保留。');
-      applyPlugin(record, { preserve: { code: draft.code } });
+      applyPlugin(record, { preserve: { code: draft.code }, preservePackageEditor: true });
       await loadResource('plugins', { strict: true });
       toast(pluginDirty() ? '已应用重命名，稳定 ID 不变；未保存的脚本仍保留。' : '已应用重命名，稳定 ID 不变。');
     } finally { lockPlugin(false); }
@@ -1249,7 +1491,9 @@
     if (!state.plugin || !confirmPluginLoss('确定放弃未保存的脚本、名称和文件名？')) return;
     if (state.plugin.isNew) { state.plugin = null; $('plugin-editor').hidden = true; $('plugin-empty').hidden = false; updatePluginDirty(); renderPlugins(); return; }
     const id = state.plugin.record.id;
-    const record = pluginRecord(await api(`/plugins/${encodeURIComponent(id)}`), id);
+    const [pluginBody, settingsResult] = await Promise.all([api(`/plugins/${encodeURIComponent(id)}`), readPackageSettings(id)]);
+    const record = pluginRecord(pluginBody, id);
+    state.packageSettings = settingsResult.value; state.packageEditorError = settingsResult.error;
     applyPlugin(record); formError('plugin-error', ''); toast('已重新读取保存的插件版本。');
   }
   async function validatePlugin() {
@@ -1615,11 +1859,15 @@
       const result = await api('/status');
       if (result.authenticated !== false) throw new Error('无法确认会话已退出，请刷新页面。');
       state.authenticated = false; state.csrf = result.csrf_token || ''; state.setup = result.setup_required === true;
+      state.sessionEpoch += 1; state.packageRequest += 1; state.packageLoad = null;
+      state.packages = null; state.packageErrors.clear(); state.packageSettings = null; state.packageEditor = null;
+      state.channelPluginOptions = {}; state.channelSourceRecord = {}; state.channelOptionsOwner = '';
       // Explicit logout discards drafts and private cached data. Expiry does not.
       state.plugin = null; state.settings = null; state.settingsFields = []; state.settingsDirty = false; state.settingsNeedsRecheck = false;
       for (const key of Object.keys(state.data)) state.data[key] = null;
       state.errors = {};
       $('plugin-form').reset(); $('preview-form').reset(); $('settings-fields').replaceChildren(); $('settings-json').value = '';
+      $('plugin-package-editor').replaceChildren(); $('plugin-package-editor').hidden = true;
       $('preview-result').replaceChildren(); $('preview-result').hidden = true; $('settings-restart').hidden = true;
       $('plugin-editor').hidden = true; $('plugin-empty').hidden = false; $('settings-form').hidden = true;
       updatePluginDirty(); $('settings-nav-dirty').hidden = true; showAuth(); toast('已退出管理会话。');

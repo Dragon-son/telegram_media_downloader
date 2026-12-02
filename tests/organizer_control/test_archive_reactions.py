@@ -43,7 +43,12 @@ class ArchiveReactionTests(unittest.TestCase):
         self.config = ConfigStore(self.root / "config.yaml")
         self.jobs = JobStore(self.root / "jobs.sqlite3", recover=False)
         self.engine = OrganizerEngine(self.root / "engine-state")
-        self.engine.plugins.create("fixture", "Fixture", "fixture.py", PLUGIN)
+        if any(plugin["id"] == "emby" for plugin in self.engine.plugins.list()):
+            current = self.engine.plugins.get("emby")
+            saved = self.engine.plugins.update("emby", PLUGIN, expected_version=current["version"])
+        else:
+            saved = self.engine.plugins.create("emby", "Fixture", "fixture.py", PLUGIN)
+        self.plugin_version = saved["version"]
         self.output = self.root / "library"
         self.message = {
             "chat_id": -1001234567890,
@@ -55,7 +60,8 @@ class ArchiveReactionTests(unittest.TestCase):
             "caption": "测试作品\n正文",
             "media": [],
         }
-        result = self.engine.organize("fixture", self.message, {}, self.output)
+        result = self.engine.organize("emby", self.message, {}, self.output,
+                                      {"plugin_version": self.plugin_version})
         self.job = self.jobs.enqueue(
             "organize", source={key: self.message[key] for key in
                                  ("chat_id", "chat_title", "message_id", "source_url")},
@@ -70,9 +76,11 @@ class ArchiveReactionTests(unittest.TestCase):
         listing = self.service.archives()
         self.assertEqual(1, listing["total"])
         item = listing["archives"][0]
-        self.assertEqual("fixture", item["plugin_id"])
-        self.assertEqual(1, item["plugin_version"])
-        self.assertEqual({"view_label": "Fixture-owned data", "layout": {"kind": "poster"}}, item["plugin_data"])
+        self.assertEqual("emby", item["plugin_id"])
+        self.assertEqual(self.plugin_version, item["plugin_version"])
+        self.assertEqual(1, item["plugin_data"]["schema_version"])
+        self.assertEqual({"view_label": "Fixture-owned data", "layout": {"kind": "poster"}},
+                         item["plugin_data"]["card"]["metadata"])
         self.assertEqual("来源频道", item["source_chat_title"])
         self.assertEqual(-1001234567890, item["source_chat_id"])
         self.assertEqual(42, item["source_message_id"])
@@ -94,7 +102,8 @@ class ArchiveReactionTests(unittest.TestCase):
             listing = self.service.archives()
         self.assertEqual(1, listing["total"])
         self.assertEqual("emby", listing["archives"][0]["plugin_id"])
-        self.assertEqual({}, listing["archives"][0]["plugin_data"])
+        self.assertEqual(1, listing["archives"][0]["plugin_data"]["schema_version"])
+        self.assertEqual("旧归档", listing["archives"][0]["plugin_data"]["card"]["title"])
         self.assertNotIn("plugin_id", old_job["result"])
 
     def test_refresh_uses_existing_event_loop_and_persists_readback(self):
