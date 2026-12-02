@@ -275,6 +275,43 @@ class TelegramRuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.runtime.stop()
         self.assertEqual("interrupted", self.jobs.get(job["id"])["status"])
 
+    async def test_queue_consumes_jobs_up_to_configured_download_task_limit(self):
+        legacy_app = self.runtime.legacy_app
+        if legacy_app is None:
+            raise AssertionError("test runtime requires a legacy app")
+        legacy_app.max_download_task = 2
+        started = []
+        both_started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def concurrent_download(client, message, node):
+            started.append(message.id)
+            if len(started) == 2:
+                both_started.set()
+            await release.wait()
+            return {"status": "success", "path": str(self.root / f"{message.id}.jpg")}
+
+        self.runtime.legacy_download = concurrent_download
+        first = SimpleNamespace(**dict(vars(self.first), media_group_id=None))
+        second = SimpleNamespace(**dict(vars(self.first), id=12, media_group_id=None))
+        self.client.messages[12] = second
+        first_job = await self.runtime.submit_message(CHAT_ID, first)
+        second_job = await self.runtime.submit_message(CHAT_ID, second)
+        if first_job is None or second_job is None:
+            raise AssertionError("test messages must be accepted")
+
+        await self.runtime.start()
+        await asyncio.wait_for(both_started.wait(), timeout=2)
+        self.assertCountEqual([10, 12], started)
+        release.set()
+        async def both_completed():
+            while True:
+                rows = [self.jobs.get(job_id) for job_id in (first_job["id"], second_job["id"])]
+                if all(row is not None and row.get("status") == "completed" for row in rows):
+                    return
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(both_completed(), timeout=2)
+
     async def test_date_filter_skips_without_downloading(self):
         self.first.date = datetime(2020, 1, 1, tzinfo=timezone.utc)
         self.second.date = self.first.date

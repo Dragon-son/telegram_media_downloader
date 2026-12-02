@@ -227,7 +227,8 @@ enable_download_txt: false
   - `file_name` - File name (may be empty)
   - `caption` - The title of the message (may be empty)
 - **file_name_prefix_split** - Custom file name prefix symbol, the default is `-`
-- **max_download_task** - The maximum number of task download tasks, the default is 5.
+- **max_download_task** - Maximum number of parallel download tasks (default: 5). When the Organizer runtime is enabled, this also controls how many durable queue jobs may be processed at once. Restart is required after changes.
+- **max_concurrent_transmissions** - Telegram file-transfer concurrency; it is not the number of queued jobs processed at once. Increase `max_download_task` to run more queue jobs simultaneously.
 - **hide_file_name** - Whether to hide the web interface file name, default `false`
 - **web_host** - Web host
 - **web_port** - Web port

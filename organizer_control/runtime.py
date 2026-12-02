@@ -257,6 +257,14 @@ class TelegramRuntime:
     def _connected(self):
         return bool(self.client is not None and getattr(self.client, "is_connected", False))
 
+    def _download_worker_count(self):
+        """Use the downloader's task limit for durable queue consumers too."""
+        value = getattr(self.legacy_app, "max_download_task", 1)
+        try:
+            return min(128, max(1, int(value)))
+        except (TypeError, ValueError):
+            return 1
+
     def status(self):
         connected = self._connected()
         worker_alive = any(not task.done() for task in self._worker_tasks)
@@ -302,13 +310,17 @@ class TelegramRuntime:
             if desired in ("pause", "continue"):
                 self.set_download_state(desired, persist=False)
         self._worker_tasks = [task for task in self._worker_tasks if not task.done()]
-        # No await between health checks and replacement: start is idempotent
-        # even when concurrent callers repair just one of the two loops.
-        if not self._worker_tasks:
+        # No await between the health check and worker creation, so concurrent
+        # start calls cannot exceed the configured durable queue consumer count.
+        desired_workers = self._download_worker_count()
+        if len(self._worker_tasks) < desired_workers:
             self._claim_retrying = False
-            task = asyncio.create_task(self._worker_loop(), name="organizer-runtime-worker")
-            task.add_done_callback(self._runtime_task_done)
-            self._worker_tasks = [task]
+            for index in range(len(self._worker_tasks), desired_workers):
+                task = asyncio.create_task(
+                    self._worker_loop(), name="organizer-runtime-worker-{}".format(index + 1)
+                )
+                task.add_done_callback(self._runtime_task_done)
+                self._worker_tasks.append(task)
         if self._poll_task is None or self._poll_task.done():
             self._poll_task = asyncio.create_task(self._poll_loop(), name="organizer-runtime-poller")
             self._poll_task.add_done_callback(self._runtime_task_done)

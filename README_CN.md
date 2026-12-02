@@ -271,7 +271,8 @@ enable_download_txt: false
   - `file_name` - 文件名称（可能为空）
   - `caption` - 消息的标题（可能为空）
 - **file_name_prefix_split** - 自定义文件名称分割符号，默认为` - `
-- **max_download_task** - 最大任务下载任务个数，默认为5个。
+- **max_download_task** - 最大并行下载任务数，默认为5。启用 Organizer runtime 时也控制持久下载队列可同时处理的任务数；修改后需重启生效。
+- **max_concurrent_transmissions** - Telegram 文件传输层的并行传输数，不等于队列任务并发数；要增加同时处理的队列任务，请调整 `max_download_task`。
 - **hide_file_name** - 是否隐藏web界面文件名称，默认`false`
 - **web_host** - web界面地址
 - **web_port** - web界面端口
