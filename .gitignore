@@ -51,6 +51,10 @@ lib64
 *.session
 *.session-journal
 
+# Private optional organizer rules
+organizer/defaults/emby.py
+organizer-state*/
+
 #Downloaded documents
 documents/
 audio/

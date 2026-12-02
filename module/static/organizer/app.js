@@ -1,0 +1,1516 @@
+/* Telegram Media Downloader — local, dependency-free management client. */
+(() => {
+  'use strict';
+
+  const API = '/api/organizer';
+  const POLL_MS = 8000;
+  const PAGE_SIZE = 20;
+  const ARCHIVE_SIZE = 24;
+  const ARCHIVE_VERIFY_SIZE = 1000;
+  const REDACTED = '[已隐藏，保持不变]';
+  const $ = id => document.getElementById(id);
+  const ICONS = {
+    layers: ['M12 3 2 8l10 5 10-5-10-5Z', 'm2 12 10 5 10-5', 'm2 16 10 5 10-5'],
+    overview: ['M3 3h7v7H3z', 'M14 3h7v7h-7z', 'M3 14h7v7H3z', 'M14 14h7v7h-7z'],
+    radio: ['M12 11h.01', 'M8.5 7.5a5 5 0 0 0 0 7', 'M15.5 7.5a5 5 0 0 1 0 7', 'M5 4a10 10 0 0 0 0 14', 'M19 4a10 10 0 0 1 0 14', 'M12 12v9'],
+    download: ['M12 3v12', 'm7 10 5 5 5-5', 'M4 16v5h16v-5'],
+    archive: ['M3 4h18v4H3z', 'M5 8v13h14V8', 'M10 12h4'],
+    code: ['m8 5-7 7 7 7', 'm16 5 7 7-7 7', 'm14 3-4 18'],
+    settings: ['M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z', 'm9 3 1-2h4l1 2 2 1 2-1 2 3-1 2v3l1 2-2 3-2-1-2 1-1 2h-4l-1-2-2-1-2 1-2-3 1-2v-3L3 6l2-3 2 1 2-1Z'],
+    terminal: ['M3 4h18v16H3z', 'm6 8 4 4-4 4', 'M13 16h5'],
+    lock: ['M5 10h14v11H5z', 'M8 10V6a4 4 0 0 1 8 0v4', 'M12 15v2'],
+    logout: ['M9 3H3v18h6', 'M9 12h12', 'm17 8 4 4-4 4'],
+    menu: ['M3 5h18', 'M3 12h18', 'M3 19h18'],
+    refresh: ['M20 7v5h-5', 'M4 17v-5h5', 'M6 7a7 7 0 0 1 12-2l2 2', 'M4 17l2 2a7 7 0 0 0 12-2'],
+    plus: ['M12 5v14', 'M5 12h14'],
+    close: ['m6 6 12 12', 'M6 18 18 6'],
+    search: ['M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15Z', 'm16 16 5 5'],
+    pause: ['M8 4v16', 'M16 4v16'],
+    play: ['m6 3 15 9-15 9V3Z'],
+    check: ['m4 12 5 5L20 6'],
+    save: ['M3 3h15l3 3v15H3V3Z', 'M7 3v6h9V3', 'M7 21v-8h10v8'],
+    history: ['M3 3v6h6', 'M3 9a9 9 0 1 1 0 6', 'M12 7v5l3 2'],
+    scan: ['M8 3H3v5', 'M16 3h5v5', 'M21 16v5h-5', 'M8 21H3v-5', 'M7 9h10', 'M7 13h10', 'M7 17h5'],
+    activity: ['M2 12h5l3-9 4 18 3-9h5'],
+    info: ['M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Z', 'M12 11v6', 'M12 7h.01'],
+    edit: ['m16 3 5 5-12 12-6 1 1-6L16 3Z', 'm13 6 5 5'],
+    trash: ['M3 6h18', 'M9 6V3h6v3', 'M5 6l1 15h12l1-15', 'M10 10v7', 'M14 10v7'],
+    file: ['M14 2H4v20h16V8l-6-6Z', 'M14 2v6h6', 'M8 13h8', 'M8 17h5'],
+    image: ['M3 3h18v18H3z', 'm3 17 6-6 5 5 3-3 4 4', 'M15 7h.01'],
+    warning: ['m12 3 10 18H2L12 3Z', 'M12 9v5', 'M12 17h.01'],
+    chevron: ['m9 5 7 7-7 7'],
+  };
+  const PAGES = {
+    overview: ['概览', 'OVERVIEW', '从消息到作品，查看工作空间的实时状态。'],
+    channels: ['监听任务', 'SOURCES', '为群组与频道设置下载规则，按需整理或补采历史。'],
+    downloads: ['下载队列', 'DOWNLOADS', '查看文件传输与处理进度，失败任务可单独重试。'],
+    archives: ['归档作品', 'LIBRARY', '已完整发布的本地作品、作者与元数据。'],
+    plugins: ['整理插件', 'RULES', '用可版本化的规则，把消息整理成可管理的作品。'],
+    settings: ['项目设置', 'PREFERENCES', '统一管理下载器配置，未修改的值保持不变。'],
+    events: ['日志', 'ACTIVITY', '查看服务端实际记录的运行事件与错误。'],
+  };
+  const MEDIA = [['video', '视频'], ['photo', '照片'], ['document', '文档'], ['audio', '音频'], ['animation', '动画'], ['voice', '语音'], ['video_note', '视频消息'], ['sticker', '贴纸']];
+  const RATINGS = ['', 'G', 'PG', 'PG-13', 'R', 'NC-17', 'TV-Y', 'TV-Y7', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA'];
+  const JOB_LABELS = { queued: '排队中', running: '运行中', downloading: '下载中', organizing: '整理中', cancelling: '正在取消', cancelled: '已取消', completed: '已完成', skipped: '已跳过', failed: '失败', interrupted: '已中断', unknown: '未知状态' };
+  const state = {
+    authenticated: false, setup: false, csrf: '', status: null, page: 'overview',
+    data: { channels: null, downloads: null, jobs: null, overviewJobs: null, archives: null, plugins: null, events: null },
+    errors: {}, pending: {}, serial: {}, jobOffset: 0, jobStatus: '', archiveOffset: 0,
+    plugin: null, pluginRequest: 0, pluginBusy: false, settings: null, settingsBusy: false, settingsDirty: false, settingsNeedsRecheck: false, settingsFields: [],
+    channelId: null, backfillId: null, dialogBaseline: {}, pollTimer: null, refreshInFlight: false,
+    archiveBusy: null, archiveDetailKey: null, expandedGroups: new Set(), retryPending: new Set(), cancelPending: new Set(),
+  };
+
+  function isObject(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
+  function own(object, key) { return Object.prototype.hasOwnProperty.call(object, key); }
+  function printable(value, fallback = '—') {
+    if (value === null || value === undefined || value === '') return fallback;
+    return typeof value === 'object' ? JSON.stringify(value) : String(value);
+  }
+  function assertSafeKeys(value) {
+    if (!value || typeof value !== 'object') return value;
+    for (const key of Object.keys(value)) {
+      if (['__proto__', 'prototype', 'constructor'].includes(key)) throw new Error(`不支持的 JSON 键：${key}`);
+      assertSafeKeys(value[key]);
+    }
+    return value;
+  }
+  function parseObject(text, label = 'JSON') {
+    let value;
+    try { value = JSON.parse(text); } catch (error) { throw new Error(`${label} 格式错误：${error.message}`); }
+    if (!isObject(value)) throw new Error(`${label} 必须是 JSON 对象，而不是数组或空值。`);
+    return assertSafeKeys(value);
+  }
+  function parseList(value) { return String(value || '').split(/[,，\n]/).map(item => item.trim()).filter(Boolean); }
+  function deepEqual(a, b) {
+    if (a === b) return true;
+    if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((v, i) => deepEqual(v, b[i]));
+    if (!isObject(a) || !isObject(b)) return false;
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every(key => own(b, key) && deepEqual(a[key], b[key]));
+  }
+  function getPath(object, path) { return path.split('.').reduce((v, key) => isObject(v) && own(v, key) ? v[key] : undefined, object); }
+  function setPath(object, path, value) {
+    const keys = path.split('.');
+    assertSafeKeys(Object.fromEntries(keys.map(key => [key, null])));
+    let target = object;
+    keys.slice(0, -1).forEach(key => { if (!isObject(target[key])) target[key] = {}; target = target[key]; });
+    target[keys[keys.length - 1]] = value;
+  }
+  function isSecretPath(path, configured = []) {
+    return configured.some(name => path === name || path.startsWith(`${name}.`)) || /password|passwd|pwd|secret|token|api_hash|credential|private_key|access_key|session_string|session_key|authorization|cookie/i.test(path) || path.split('.').some(key => ['key', 'session', 'api_key'].includes(key.toLowerCase()));
+  }
+  function isMasked(value) {
+    return typeof value === 'string' && (/^(\*{3,}|•{3,}|<redacted>|\[REDACTED\]|\*+REDACTED\*+)$/i.test(value) || value === REDACTED);
+  }
+  function containsHidden(value) {
+    if (isMasked(value)) return true;
+    if (Array.isArray(value)) return value.some(containsHidden);
+    return isObject(value) && Object.values(value).some(containsHidden);
+  }
+  function redactSettings(value, configured = [], path = '') {
+    if (isSecretPath(path, configured) || isMasked(value)) return value === '' || value === null ? '' : REDACTED;
+    if (Array.isArray(value)) return value.map((v, i) => redactSettings(v, configured, path ? `${path}.${i}` : String(i)));
+    if (!isObject(value)) return value;
+    const result = {};
+    for (const [key, child] of Object.entries(assertSafeKeys(value))) {
+      if (!path && key === 'chat') continue;
+      result[key] = redactSettings(child, configured, path ? `${path}.${key}` : key);
+    }
+    return result;
+  }
+  function settingsDiff(before, after, configured = [], path = '') {
+    assertSafeKeys(after);
+    const result = {};
+    for (const [key, value] of Object.entries(after)) {
+      const fullPath = path ? `${path}.${key}` : key;
+      if (!path && (key === 'chat' || key === 'revision')) {
+        if (!deepEqual(before[key], value)) throw new Error(`${key} 不能在高级 JSON 中修改。`);
+        continue;
+      }
+      if (isSecretPath(fullPath, configured) || isMasked(before[key])) {
+        if (!deepEqual(value, before[key]) && value !== '' && value !== null && !isMasked(value)) throw new Error(`${fullPath} 是敏感字段，请使用密码输入框设置新值。`);
+        continue;
+      }
+      if (isMasked(value)) continue;
+      if (containsHidden(before[key]) && !deepEqual(before[key], value) && (Array.isArray(before[key]) || !isObject(value))) throw new Error(`${fullPath} 含隐藏值，不能整体替换或删除。请只修改可见的非敏感子字段。`);
+      if (isObject(value)) {
+        const nested = settingsDiff(isObject(before[key]) ? before[key] : {}, value, configured, fullPath);
+        if (Object.keys(nested).length) result[key] = nested;
+      } else if (!deepEqual(before[key], value)) {
+        // Arrays containing a redaction cannot safely be replaced atomically.
+        if (Array.isArray(value) && JSON.stringify(value).includes(REDACTED)) throw new Error(`${fullPath} 含隐藏值，不能整体替换。请保留该数组。`);
+        result[key] = value;
+      }
+    }
+    return result;
+  }
+  function safePosterURL(value, origin) {
+    if (typeof value !== 'string' || !value) return null;
+    try {
+      const url = new URL(value, origin);
+      if (url.origin !== origin || !/^\/api\/organizer\/archives\/[^/]+\/\d+\/poster$/.test(url.pathname)) return null;
+      return url.href;
+    } catch (_) { return null; }
+  }
+  async function decodeResponse(response) {
+    let text;
+    try { text = await response.text(); } catch (_) { throw new Error('无法读取服务端响应，请重试。'); }
+    let body;
+    try { body = text ? JSON.parse(text) : {}; } catch (_) { throw new Error(`API 返回了非 JSON 内容（HTTP ${response.status}），请检查管理服务路由。`); }
+    if (!isObject(body)) throw new Error('API 响应不符合约定：需要 JSON envelope 对象。');
+    if (!response.ok || own(body, 'error')) {
+      const error = new Error(printable(body.error || body.message, `请求失败（HTTP ${response.status}）`));
+      error.status = response.status;
+      throw error;
+    }
+    return body;
+  }
+  async function api(path, options = {}) {
+    const method = options.method || 'GET';
+    const headers = { Accept: 'application/json' };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25000);
+    if (method !== 'GET') {
+      headers['Content-Type'] = 'application/json';
+      if (state.csrf) headers['X-CSRF-Token'] = state.csrf;
+      else if (!path.startsWith('/auth/')) { clearTimeout(timer); throw new Error('缺少 CSRF 令牌，请刷新页面后重新登录。'); }
+    }
+    try {
+      const response = await fetch(`${API}${path}`, {
+        method, headers, credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
+        ...(method !== 'GET' ? { body: JSON.stringify(options.body || {}) } : {}),
+      });
+      return await decodeResponse(response);
+    } catch (error) {
+      if (error.status === 401 && state.authenticated) expireSession();
+      if (error.name === 'AbortError') throw new Error('请求超时，服务端可能仍在处理。请刷新记录确认后再重试。');
+      if (error instanceof TypeError) throw new Error('无法连接管理 API，请检查网络或隔离实例是否已启动。');
+      throw error;
+    } finally { clearTimeout(timer); }
+  }
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+  function icon(name) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('class', 'icon');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    for (const d of ICONS[name] || ICONS.file) {
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('d', d);
+      svg.append(path);
+    }
+    return svg;
+  }
+  function button(label, iconName, action, className = 'button') {
+    const node = el('button', className);
+    node.type = 'button';
+    if (iconName) node.append(icon(iconName));
+    if (label) node.append(el('span', '', label));
+    node.addEventListener('click', () => action(node));
+    return node;
+  }
+  function iconButton(label, name, action, extra = '') {
+    const node = button('', name, action, `icon-button ${extra}`);
+    node.setAttribute('aria-label', label);
+    node.title = label;
+    return node;
+  }
+  function setText(id, value) { $(id).textContent = printable(value); }
+  function formError(id, message) { const node = $(id); node.textContent = message || ''; node.hidden = !message; }
+  function toast(message, danger = false) {
+    const node = el('div', `toast${danger ? ' danger' : ''}`);
+    node.setAttribute('role', danger ? 'alert' : 'status');
+    node.append(icon(danger ? 'warning' : 'check'), el('span', '', message), iconButton('关闭通知', 'close', () => node.remove()));
+    $('toasts').append(node);
+    if (!danger) setTimeout(() => node.remove(), 6500);
+  }
+  async function run(node, work, errorId) {
+    if (node && node.disabled) return;
+    if (errorId) formError(errorId, '');
+    const spinner = el('span', 'spinner button-spinner');
+    spinner.setAttribute('aria-hidden', 'true');
+    if (node) { node.disabled = true; node.setAttribute('aria-busy', 'true'); node.prepend(spinner); }
+    try { return await work(); } catch (error) {
+      const message = error.message || String(error);
+      if (errorId) {
+        formError(errorId, message);
+        if ($(errorId).closest('[hidden]')) toast(message, true);
+        else $(errorId).scrollIntoView({ block: 'nearest' });
+      }
+      else toast(message, true);
+      return undefined;
+    } finally {
+      spinner.remove();
+      if (node) { node.disabled = false; node.removeAttribute('aria-busy'); }
+      if (node && node.id === 'download-toggle') renderDownloadState();
+    }
+  }
+  function loading(target, label = '正在读取实时数据…') {
+    const node = el('div', 'loading-state');
+    node.setAttribute('role', 'status');
+    node.append(el('span', 'spinner'), el('span', '', label));
+    target.replaceChildren(node);
+  }
+  function empty(target, title, description, name = 'archive', action) {
+    const node = el('div', 'empty-state');
+    node.append(icon(name), el('h3', '', title), el('p', '', description));
+    if (action) node.append(action);
+    target.replaceChildren(node);
+  }
+  function badge(label, tone = 'neutral') { return el('span', `badge ${tone}`, label); }
+  function jobBadge(value) {
+    const tone = ['completed', 'cancelled'].includes(value) ? 'success' : ['failed', 'interrupted'].includes(value) ? 'danger' : ['queued', 'skipped', 'unknown'].includes(value) ? 'neutral' : 'accent';
+    return badge(JOB_LABELS[value] || printable(value, '未知状态'), tone);
+  }
+  function formatTime(value) {
+    if (value === undefined || value === null || value === '') return '—';
+    const date = new Date(typeof value === 'number' && value < 1e12 ? value * 1000 : value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    return date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+  }
+  function formatBytes(value) {
+    if (value === null || value === undefined || value === '') return '—';
+    if (!Number.isFinite(Number(value))) return String(value);
+    const bytes = Math.max(0, Number(value));
+    if (bytes < 1024) return `${bytes.toFixed(0)} B`;
+    const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+    const level = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)) - 1, units.length - 1);
+    return `${(bytes / (1024 ** (level + 1))).toFixed(1)} ${units[level]}`;
+  }
+  function formatSpeed(value) { return typeof value === 'number' ? `${formatBytes(value)}/s` : printable(value); }
+  function collection(key) { return state.data[key] && state.data[key][key === 'overviewJobs' ? 'jobs' : key]; }
+  function resourcePath(key) {
+    if (key === 'overviewJobs') return `/jobs?${new URLSearchParams({ status: '', limit: 5, offset: 0 })}`;
+    if (key === 'jobs') return `/jobs?${new URLSearchParams({ group_by: 'message', status: state.jobStatus, limit: PAGE_SIZE, offset: state.jobOffset })}`;
+    if (key === 'archives') return `/archives?${new URLSearchParams({ limit: ARCHIVE_SIZE, offset: state.archiveOffset })}`;
+    return `/${key}`;
+  }
+  function validateCollection(key, body) {
+    if (key === 'overviewJobs') {
+      if (body.group_by === 'message') throw new Error('概览需要平铺任务，不能将消息组总数当作任务总数。');
+      key = 'jobs';
+    }
+    if (!Array.isArray(body[key])) throw new Error(`API /${key} 缺少 ${key} 数组，不能显示实际数据。`);
+    if (body[key].some(item => !isObject(item))) throw new Error(`API /${key} 数组含无效记录，无法按合同渲染。`);
+    if (['channels', 'plugins', 'jobs'].includes(key) && body[key].some(item => item.id === undefined || item.id === null || item.id === '')) throw new Error(`API /${key} 记录缺少稳定 ID。`);
+    if (['jobs', 'archives'].includes(key) && (!Number.isInteger(body.total) || body.total < body[key].length)) throw new Error(`API /${key} 的 total 与数据不一致。`);
+    const groups = key === 'jobs' && body.group_by === 'message' ? body.jobs : key === 'downloads' && own(body, 'message_groups') ? body.message_groups : null;
+    if (groups !== null || key === 'downloads' && own(body, 'message_groups')) {
+      if (!Array.isArray(groups) || groups.some(group => !isObject(group) || !group.id || !Array.isArray(group.files) || group.files.some(file => !isObject(file)) || (key === 'jobs' && (!Array.isArray(group.jobs) || group.jobs.some(job => !isObject(job) || !job.id))) || ((key === 'jobs' || key === 'downloads') && own(group, 'cancellable_job_ids') && (!Array.isArray(group.cancellable_job_ids) || group.cancellable_job_ids.some(id => id === null || id === undefined || id === ''))) || ((key === 'jobs' || key === 'downloads') && own(group, 'cancelling_job_ids') && (!Array.isArray(group.cancelling_job_ids) || group.cancelling_job_ids.some(id => id === null || id === undefined || id === ''))))) throw new Error('消息队列分组缺少稳定 ID、文件或真实子任务数组。');
+    }
+    return body;
+  }
+  async function loadResource(key, { strict = false } = {}) {
+    // A deletion owns archive readback until reconciliation completes. Older
+    // in-flight GETs are invalidated when it starts, including manual refreshes.
+    if (key === 'archives' && state.archiveBusy) return null;
+    const serial = (state.serial[key] || 0) + 1;
+    state.serial[key] = serial;
+    state.pending[key] = true;
+    if (!state.data[key]) renderResource(key);
+    try {
+      const body = validateCollection(key, await api(resourcePath(key)));
+      if (serial !== state.serial[key]) return null;
+      state.data[key] = body;
+      delete state.errors[key];
+      return body;
+    } catch (error) {
+      if (serial === state.serial[key]) state.errors[key] = error.message;
+      if (strict) throw error;
+      return null;
+    } finally {
+      if (serial === state.serial[key]) { state.pending[key] = false; renderResource(key); }
+    }
+  }
+  function resourceReady(key, target) {
+    if (state.errors[key]) {
+      const node = el('div', 'resource-error');
+      node.setAttribute('role', 'alert');
+      node.append(el('p', '', `读取失败：${state.errors[key]}`), button('重新读取', 'refresh', node => run(node, () => loadResource(key, { strict: true }))));
+      target.replaceChildren(node);
+      return false;
+    }
+    if (!state.data[key]) { loading(target); return false; }
+    return true;
+  }
+  function renderResource(key) {
+    if (key === 'channels') renderChannels();
+    if (key === 'downloads') renderDownloads();
+    if (key === 'jobs') renderJobs();
+    if (key === 'archives') renderArchives();
+    if (key === 'plugins') renderPlugins();
+    if (key === 'events') renderEvents();
+    if (state.page === 'overview') renderOverview();
+  }
+  function definition(target, items) {
+    const dl = el('dl');
+    for (const [label, value] of items) {
+      const row = el('div', 'definition-row');
+      row.append(el('dt', '', label));
+      const dd = el('dd');
+      if (value instanceof Node) dd.append(value); else dd.textContent = printable(value);
+      row.append(dd); dl.append(row);
+    }
+    target.replaceChildren(dl);
+  }
+
+  function showAuth(message = '') {
+    document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
+    closeMenu();
+    $('boot').hidden = true; $('app').hidden = true; $('auth').hidden = false;
+    $('setup-token-field').hidden = !state.setup;
+    $('password-confirm-field').hidden = !state.setup;
+    $('setup-token').required = state.setup;
+    $('auth-password-confirm').required = state.setup;
+    $('auth-password').minLength = state.setup ? 12 : 1;
+    $('auth-password').autocomplete = state.setup ? 'new-password' : 'current-password';
+    setText('auth-kicker', state.setup ? '首次初始化' : '安全访问');
+    setText('auth-title', state.setup ? '建立安全的管理入口' : '登录媒体工作台');
+    setText('auth-description', state.setup ? '使用本机私有令牌设置管理密码，建议至少 12 位。' : '使用项目配置的管理密码登录。');
+    setText('auth-submit', state.setup ? '完成初始化并登录' : '登录');
+    formError('auth-error', message);
+    stopPoll();
+  }
+  function expireSession() {
+    state.authenticated = false; state.csrf = '';
+    document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
+    showAuth('会话已过期，请重新登录。此标签页的未保存草稿仍保留。');
+  }
+  async function refreshStatus() {
+    const body = await api('/status');
+    if (typeof body.authenticated !== 'boolean') throw new Error('API /status 缺少 authenticated，无法确认安全会话。');
+    state.status = body;
+    state.authenticated = body.authenticated;
+    state.setup = body.setup_required === true;
+    if (typeof body.csrf_token === 'string') state.csrf = body.csrf_token;
+    if (!state.authenticated) { showAuth(state.settingsNeedsRecheck ? '管理凭据已提交，请用新密码登录。登录后将重新读取设置以确认结果。' : ''); return false; }
+    $('global-error').hidden = true;
+    renderStatus();
+    return true;
+  }
+  function renderStatus() {
+    const runtime = state.status && state.status.runtime || {};
+    const offline = runtime.mode === 'offline';
+    const connected = runtime.connected === true;
+    setText('runtime-label', offline ? '离线模式' : connected ? 'Telegram 已连接' : 'Telegram 未连接');
+    setText('runtime-mode', runtime.mode ? `运行模式 · ${runtime.mode}` : '管理服务可用');
+    $('runtime-dot').className = `status-dot ${connected && !offline ? 'connected' : 'offline'}`;
+    const notice = $('runtime-notice');
+    notice.hidden = connected && !offline;
+    notice.className = 'notice';
+    notice.textContent = offline ? '当前为离线管理模式：可管理配置和脚本，但不会连接 Telegram，监听与历史补采不会实际执行。' : 'Telegram 当前未连接。可以管理规则与配置；监听、下载和补采需等待运行端连接，页面不会将其显示为已监听。';
+    renderDownloadState();
+    if (state.page === 'overview') renderOverview();
+  }
+  async function bootstrap() {
+    $('boot').hidden = false; $('boot-retry').hidden = true;
+    setText('boot-message', '正在确认安全会话…');
+    try {
+      if (!(await refreshStatus())) return;
+      if (state.settingsNeedsRecheck) {
+        await loadSettings(); state.settingsNeedsRecheck = false;
+        toast('管理会话已恢复，已重新读取脱敏设置，请确认配置。');
+      }
+      $('auth').hidden = true; $('app').hidden = false; $('boot').hidden = true;
+      activatePage(routeFromHash(), false);
+      await refreshPage();
+    } catch (error) {
+      if (state.authenticated) { $('boot').hidden = true; $('app').hidden = false; showGlobalError(error); }
+      else { setText('boot-message', error.message); $('boot-retry').hidden = false; }
+    } finally { if (state.authenticated) schedulePoll(); }
+  }
+  function routeFromHash() { const route = location.hash.slice(1); return own(PAGES, route) ? route : 'overview'; }
+  function activatePage(page, refresh = true) {
+    state.page = own(PAGES, page) ? page : 'overview';
+    const [title, kicker, description] = PAGES[state.page];
+    document.title = `${title} · 媒体工作台`;
+    setText('page-title', title); setText('breadcrumb-current', title); setText('page-kicker', `工作空间 / ${kicker}`); setText('page-description', description);
+    document.querySelectorAll('[data-view]').forEach(node => { node.hidden = node.dataset.view !== state.page; });
+    document.querySelectorAll('#navigation [data-page]').forEach(node => { if (node.dataset.page === state.page) node.setAttribute('aria-current', 'page'); else node.removeAttribute('aria-current'); });
+    $('page-actions').replaceChildren();
+    if (['overview', 'channels'].includes(state.page)) $('page-actions').append(button('新增监听任务', 'plus', node => run(node, () => openChannel())));
+    if (state.page === 'plugins') $('page-actions').append(button('新增插件', 'plus', () => newPlugin()));
+    closeMenu();
+    if (refresh && state.authenticated) $('main').focus({ preventScroll: true });
+    if (state.page === 'overview') renderOverview();
+    if (refresh && state.authenticated) void refreshPage();
+  }
+  function showGlobalError(error) {
+    $('global-error').textContent = `同步失败：${error.message || error}。已显示的数据可能不是最新状态。`;
+    $('global-error').hidden = false;
+  }
+  async function refreshPage({ explicit = false } = {}) {
+    if (!state.authenticated || document.hidden) return;
+    const page = state.page;
+    const resources = { overview: ['channels', 'downloads', 'overviewJobs', 'archives', 'events'], channels: ['channels', 'plugins'], downloads: ['downloads', 'jobs'], archives: ['archives'], plugins: ['plugins'], settings: [], events: ['events'] }[page];
+    const work = resources.map(key => loadResource(key));
+    if (page === 'settings' && !state.settingsBusy && (!state.settings || explicit)) {
+      if (!state.settingsDirty || window.confirm('重新读取会丢弃未保存的设置，是否继续？')) work.push(loadSettings());
+    }
+    await Promise.all(work);
+    if (page === 'plugins' && !state.plugin && collection('plugins') && collection('plugins').length) await run(null, () => selectPlugin(collection('plugins')[0].id));
+    if (state.authenticated && page === state.page) setText('sync-label', resources.some(key => state.errors[key]) ? '部分同步失败' : `已同步 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`);
+  }
+  function stopPoll() { clearTimeout(state.pollTimer); state.pollTimer = null; }
+  function schedulePoll() {
+    stopPoll();
+    if (!state.authenticated || document.hidden) return;
+    state.pollTimer = setTimeout(async () => {
+      if (state.refreshInFlight || document.hidden) { schedulePoll(); return; }
+      state.refreshInFlight = true;
+      try { if (await refreshStatus()) await refreshPage(); } catch (error) { showGlobalError(error); }
+      finally { state.refreshInFlight = false; schedulePoll(); }
+    }, POLL_MS);
+  }
+  function syncMenuAccessibility() {
+    const mobile = window.matchMedia('(max-width: 720px)').matches;
+    const open = mobile && $('sidebar').classList.contains('is-open');
+    $('sidebar').inert = mobile && !open;
+    $('sidebar').setAttribute('aria-hidden', String(mobile && !open));
+    document.querySelector('.workspace').inert = open;
+    if (!mobile) { $('sidebar-scrim').hidden = true; $('menu-toggle').setAttribute('aria-expanded', 'false'); }
+  }
+  function closeMenu() { $('sidebar').classList.remove('is-open'); $('sidebar-scrim').hidden = true; $('menu-toggle').setAttribute('aria-expanded', 'false'); syncMenuAccessibility(); }
+  function openMenu() { $('sidebar').classList.add('is-open'); $('sidebar-scrim').hidden = false; $('menu-toggle').setAttribute('aria-expanded', 'true'); syncMenuAccessibility(); const link = $('navigation').querySelector('[aria-current="page"]'); if (link) link.focus(); }
+
+  function renderOverview() {
+    const channels = state.errors.channels ? null : collection('channels');
+    const jobs = state.errors.overviewJobs ? null : state.data.overviewJobs;
+    const archives = state.errors.archives ? null : state.data.archives;
+    const downloads = state.errors.downloads ? null : state.data.downloads;
+    const stats = [
+      ['监听任务', channels ? channels.length : '—', channels ? `${channels.filter(channel => channel.enabled).length} 个已启用 · 实际监听以运行端为准` : '等待来源数据', 'radio'],
+      ['处理任务', jobs ? jobs.total : '—', '包含已完成、排队与失败任务', 'layers'],
+      ['已归档作品', archives ? archives.total : '—', '仅统计完整发布的作品', 'archive'],
+      ['下载速度', downloads ? formatSpeed(downloads.download_speed) : '—', '来自原下载器的实时传输', 'download'],
+    ];
+    $('overview-stats').replaceChildren(...stats.map(([label, value, note, name]) => {
+      const card = el('div', 'stat-card'); const heading = el('div', 'stat-label');
+      heading.append(el('span', '', label), icon(name)); card.append(heading, el('div', 'stat-value', value), el('p', 'stat-note', note)); return card;
+    }));
+    if (resourceReady('overviewJobs', $('overview-jobs'))) {
+      const rows = collection('overviewJobs');
+      if (!rows.length) empty($('overview-jobs'), '还没有处理任务', '新消息或手动历史补采入队后，会在这里显示进度。', 'layers');
+      else $('overview-jobs').replaceChildren(...rows.slice(0, 5).map(job => jobRow(job, true)));
+    }
+    const runtime = state.status && state.status.runtime || {};
+    definition($('overview-runtime'), [
+      ['Telegram', badge(runtime.connected === true && runtime.mode !== 'offline' ? '已连接' : '未连接', runtime.connected === true && runtime.mode !== 'offline' ? 'success' : 'warning')],
+      ['运行模式', runtime.mode], ['下载状态', downloadStateLabel()],
+      ['监听状态', runtime.listening === true ? '运行端报告正在监听' : runtime.listening === false ? '未监听' : '由运行端报告'],
+      ['运行说明', runtime.message || runtime.reason || runtime.error || '—'],
+    ]);
+    if (resourceReady('events', $('overview-events'))) {
+      const events = collection('events');
+      if (!events.length) empty($('overview-events'), '暂无运行动态', '服务端尚未记录事件。', 'activity');
+      else $('overview-events').replaceChildren(...events.slice(0, 4).map(eventRow));
+    }
+  }
+
+  function channelTitle(channel) { return printable(channel.title || channel.chat_title || channel.chat_id, '未命名来源'); }
+  function renderChannels() {
+    const target = $('channels-list');
+    if (!resourceReady('channels', target)) return;
+    const channels = collection('channels');
+    setText('nav-channel-count', channels.length);
+    const query = $('channel-search').value.trim().toLocaleLowerCase();
+    const filtered = channels.filter(item => `${channelTitle(item)} ${printable(item.chat_id, '')} ${printable(item.id, '')}`.toLocaleLowerCase().includes(query));
+    setText('channel-summary', query ? `显示 ${filtered.length} / ${channels.length} 个任务` : `${channels.length} 个任务`);
+    if (!filtered.length) { empty(target, query ? '没有匹配的监听任务' : '添加第一个消息来源', query ? '试试其他名称、群组 ID 或链接。' : '支持群组和频道；整理插件可选，默认保留普通下载。', 'radio', !query ? button('新增监听任务', 'plus', node => run(node, () => openChannel())) : null); return; }
+    target.replaceChildren(...filtered.map(channel => {
+      const card = el('article', 'task-card'); const main = el('div'); const heading = el('div', 'task-card-title');
+      const symbol = el('span', 'source-icon'); symbol.append(icon('radio'));
+      heading.append(symbol, el('h3', '', channelTitle(channel)), badge(channel.enabled ? '已启用' : '已停用', channel.enabled ? 'success' : 'neutral'));
+      const meta = el('div', 'task-meta');
+      const plugin = (collection('plugins') || []).find(item => item.id === channel.organizer);
+      meta.append(el('span', 'mono', printable(channel.chat_id)), el('span', '', channel.listen ? '监听已配置' : '不监听新消息'), el('span', '', channel.organizer ? `整理：${plugin ? plugin.name : channel.organizer}` : '不整理 · 普通下载'));
+      main.append(heading, meta);
+      const details = [];
+      if (channel.organizer) details.push(Array.isArray(channel.authors) && channel.authors.length ? `作者：${channel.authors.join('、')}` : '作者：不限');
+      if (channel.output_dir) details.push(`目录：${channel.output_dir}`);
+      if (Array.isArray(channel.media_types) && channel.media_types.length) details.push(`媒体：${channel.media_types.join(' / ')}`);
+      if (details.length) main.append(el('p', 'task-detail', details.join(' · ')));
+      const actions = el('div', 'task-actions');
+      actions.append(button(channel.enabled ? '停用' : '启用', channel.enabled ? 'pause' : 'play', node => run(node, () => updateChannelFlag(channel, 'enabled', !channel.enabled)), 'button small'), button(channel.listen ? '关闭监听' : '启用监听', 'radio', node => run(node, () => updateChannelFlag(channel, 'listen', !channel.listen)), 'button small'), button('历史补采', 'history', () => openBackfill(channel), 'button small'), iconButton('编辑任务', 'edit', node => run(node, () => openChannel(channel))), iconButton('删除任务', 'trash', node => run(node, () => deleteChannel(channel))));
+      card.append(main, actions); return card;
+    }));
+  }
+  function fillPluginSelect(selected = '') {
+    const select = $('channel-plugin');
+    const options = [new Option('不整理 · 普通下载', '')];
+    for (const plugin of collection('plugins') || []) options.push(new Option(`${plugin.name || plugin.id} · v${plugin.version}`, plugin.id));
+    if (selected && !options.some(option => option.value === selected)) options.push(new Option(`${selected}（当前插件未在列表中）`, selected));
+    select.replaceChildren(...options); select.value = selected; syncChannelPlugin();
+  }
+  function syncChannelPlugin() {
+    const active = !!$('channel-plugin').value;
+    $('channel-authors').disabled = !active;
+    const rating = $('channel-rating');
+    rating.disabled = !active;
+    if (!active) rating.value = '';
+    setText('channel-plugin-help', active ? '先解析完整媒体组，再根据文案作者白名单过滤与下载。' : '不整理时沿用原下载逻辑，作者白名单不参与过滤。');
+  }
+  function channelPayload() {
+    const organizer = $('channel-plugin').value;
+    return { chat_id: $('channel-chat').value.trim(), title: $('channel-title').value.trim(), enabled: $('channel-enabled').checked, listen: $('channel-listen').checked, organizer, ...(organizer ? { rating: $('channel-rating').value } : {}), authors: parseList($('channel-authors').value), output_dir: $('channel-output').value.trim(), download_filter: $('channel-filter').value, media_types: [...$('channel-media').querySelectorAll('input:checked')].map(node => node.value) };
+  }
+  async function openChannel(channel = null) {
+    if (!state.data.plugins || state.errors.plugins) await loadResource('plugins', { strict: true });
+    if (!state.authenticated) throw new Error('会话已失效，请重新登录。');
+    state.channelId = channel ? String(channel.id) : null;
+    setText('channel-dialog-title', channel ? '编辑监听任务' : '新增监听任务');
+    $('channel-chat').value = channel ? printable(channel.chat_id, '') : '';
+    $('channel-title').value = channel ? printable(channel.title, '') : '';
+    $('channel-enabled').checked = channel ? !!channel.enabled : true;
+    $('channel-listen').checked = channel ? !!channel.listen : true;
+    $('channel-authors').value = channel && Array.isArray(channel.authors) ? channel.authors.join('\n') : '';
+    $('channel-output').value = channel ? printable(channel.output_dir, '') : '';
+    $('channel-filter').value = channel ? printable(channel.download_filter, '') : '';
+    const types = channel && Array.isArray(channel.media_types) ? channel.media_types : [];
+    const available = [...MEDIA, ...types.filter(value => !MEDIA.some(([key]) => key === value)).map(value => [value, value])];
+    $('channel-media').replaceChildren(...available.map(([key, label]) => {
+      const node = el('label', 'check-label'); const checkbox = el('input'); checkbox.type = 'checkbox'; checkbox.value = key; checkbox.checked = types.includes(key); node.append(checkbox, el('span', '', label)); return node;
+    }));
+    fillPluginSelect(channel && channel.organizer || '');
+    const rating = $('channel-rating');
+    rating.value = channel && channel.organizer && RATINGS.includes(channel.rating || '') ? channel.rating || '' : '';
+    syncChannelPlugin();
+    formError('channel-error', ''); state.dialogBaseline['channel-dialog'] = JSON.stringify(channelPayload());
+    $('channel-dialog').showModal();
+  }
+  async function verifyChannel(id, expected) {
+    const body = await loadResource('channels', { strict: true });
+    const channel = body.channels.find(item => String(item.id) === String(id));
+    if (!channel) throw new Error('保存请求已返回，但重新读取时未找到该稳定任务 ID。请刷新确认。');
+    for (const [key, value] of Object.entries(expected)) {
+      if (['enabled', 'listen', 'organizer'].includes(key) && !deepEqual(channel[key] || (key === 'organizer' ? '' : false), value)) throw new Error(`任务字段 ${key} 的读回值不一致，请刷新确认。`);
+      if (key === 'rating' && !deepEqual(channel.rating, value)) throw new Error('任务字段 rating 的读回值不一致，请刷新确认。');
+    }
+    return channel;
+  }
+  async function updateChannelFlag(channel, key, value) {
+    await api(`/channels/${encodeURIComponent(channel.id)}`, { method: 'PUT', body: { [key]: value } });
+    await verifyChannel(channel.id, { [key]: value });
+    toast(key === 'listen' ? value ? '监听规则已启用；实际连接状态以运行端为准。' : '已关闭新消息监听。' : value ? '任务已启用。' : '任务已停用。');
+  }
+  async function saveChannel() {
+    const payload = channelPayload();
+    if (!payload.chat_id) throw new Error('请填写群组 / 频道 ID 或链接。');
+    const id = state.channelId;
+    const result = await api(id ? `/channels/${encodeURIComponent(id)}` : '/channels', { method: id ? 'PUT' : 'POST', body: payload });
+    const record = isObject(result.channel) ? result.channel : result;
+    let saved;
+    if (id || record.id !== undefined) saved = await verifyChannel(id || record.id, payload);
+    else {
+      const body = await loadResource('channels', { strict: true });
+      saved = body.channels.find(item => String(item.chat_id) === payload.chat_id);
+      if (!saved) throw new Error('创建请求已返回，但来源列表中未找到该任务，请刷新确认。');
+    }
+    state.dialogBaseline['channel-dialog'] = JSON.stringify(channelPayload());
+    $('channel-dialog').close(); toast(`已保存「${channelTitle(saved)}」。新任务不会自动扫描历史。`);
+  }
+  async function deleteChannel(channel) {
+    if (!window.confirm(`删除「${channelTitle(channel)}」的监听配置？\n已下载文件与归档作品不会被删除。`)) return;
+    await api(`/channels/${encodeURIComponent(channel.id)}`, { method: 'DELETE' });
+    const body = await loadResource('channels', { strict: true });
+    if (body.channels.some(item => String(item.id) === String(channel.id))) throw new Error('删除请求已返回，但列表仍包含此任务，请刷新确认。');
+    toast('已删除监听配置，保留已下载文件。');
+  }
+  function backfillSnapshot() { return ['backfill-start', 'backfill-end', 'backfill-date-start', 'backfill-date-end', 'backfill-limit'].map(id => $(id).value).join('|'); }
+  function openBackfill(channel) {
+    state.backfillId = String(channel.id); $('backfill-form').reset();
+    setText('backfill-channel', channelTitle(channel)); formError('backfill-error', '');
+    state.dialogBaseline['backfill-dialog'] = backfillSnapshot(); $('backfill-dialog').showModal();
+  }
+  function optionalInteger(value, label) {
+    if (!value) return undefined;
+    const number = Number(value);
+    if (!Number.isSafeInteger(number) || number < 1) throw new Error(`${label} 必须是大于 0 的安全整数。`);
+    return number;
+  }
+  async function saveBackfill() {
+    const body = {};
+    const start = optionalInteger($('backfill-start').value, '起始消息 ID');
+    const end = optionalInteger($('backfill-end').value, '结束消息 ID');
+    if (start !== undefined) body.start_id = start;
+    if (end !== undefined) body.end_id = end;
+    if (start !== undefined && end !== undefined && start > end) throw new Error('起始消息 ID 不能大于结束消息 ID。');
+    if ($('backfill-date-start').value) body.date_start = new Date(`${$('backfill-date-start').value}T00:00:00`).toISOString();
+    if ($('backfill-date-end').value) body.date_end = new Date(`${$('backfill-date-end').value}T23:59:59.999`).toISOString();
+    if (body.date_start && body.date_end && body.date_start > body.date_end) throw new Error('起始日期不能晚于结束日期。');
+    if (!Object.keys(body).length) throw new Error('至少填写一项消息 ID 或日期边界。');
+    body.limit = optionalInteger($('backfill-limit').value, '采集上限');
+    if (!body.limit || body.limit > 10000) throw new Error('采集上限需在 1–10000 之间。');
+    const result = await api(`/channels/${encodeURIComponent(state.backfillId)}/backfill`, { method: 'POST', body });
+    state.jobOffset = 0; state.jobStatus = ''; $('job-status').value = '';
+    const jobs = await loadResource('jobs', { strict: true });
+    const record = result.job || result;
+    const id = record.id || record.job_id;
+    if (!jobs || id !== undefined && !jobs.jobs.some(item => (jobs.group_by === 'message' ? item.jobs : [item]).some(child => String(child.id || child.job_id) === String(id)))) throw new Error(`补采已返回任务 ${id}，但当前队列未读到它。请刷新队列确认，不要重复提交。`);
+    if (id === undefined) throw new Error('补采接口未返回持久化任务 ID，无法确认提交结果。请检查队列。');
+    $('backfill-dialog').close(); toast(`补采任务已入队 · ${id}。离线模式下不会执行。`);
+  }
+
+  function currentDownloadState() { return state.data.downloads && (state.data.downloads.state || state.data.downloads.download_state) || state.status && state.status.download_state; }
+  function downloadStateLabel() {
+    const value = currentDownloadState();
+    return ({ pause: '已暂停', continue: '允许下载', offline: '离线 · 不执行下载', disconnected: '连接已断开', unknown: '运行端状态未知' })[value] || printable(value, '未报告');
+  }
+  function renderDownloadState() {
+    const value = currentDownloadState();
+    setText('download-state-label', downloadStateLabel());
+    const node = $('download-toggle');
+    node.disabled = !['pause', 'continue'].includes(value);
+    node.replaceChildren(icon(value === 'pause' ? 'play' : 'pause'), el('span', '', value === 'pause' ? '继续下载' : value === 'continue' ? '暂停下载' : value === 'offline' ? '离线不可控制' : value === 'disconnected' ? '等待运行端连接' : '状态未报告'));
+  }
+  function knownNumber(value) { return typeof value === 'number' && Number.isFinite(value) && value >= 0; }
+  function queueProgress(value, label, className = '') {
+    const progress = el('div', `progress ${className}`);
+    const bar = el('progress'); bar.max = 100;
+    const text = knownNumber(value) ? `${Math.min(100, value).toFixed(1)}%` : '未知';
+    if (knownNumber(value)) bar.value = Math.min(100, value);
+    bar.setAttribute('aria-label', `${label} ${text}`);
+    progress.append(bar, el('span', '', `${label} ${text}`)); return progress;
+  }
+  function byteSummary(item) {
+    return `${knownNumber(item.downloaded) ? formatBytes(item.downloaded) : '未知'} / ${knownNumber(item.total_size) ? formatBytes(item.total_size) : '未知'} · ${knownNumber(item.download_speed) ? formatSpeed(item.download_speed) : '速度未知'}`;
+  }
+  function queueFileRow(item) {
+    const row = el('div', 'data-row queue-file'); row.dataset.fileId = printable(item.id, '');
+    const main = el('div', 'row-main');
+    const title = item.filename || `媒体 ${printable(item.message_id, '身份未知')}`;
+    main.append(el('span', 'row-title', title), el('p', 'row-subtitle', `消息 ID ${printable(item.message_id, '未知')} · ${byteSummary(item)}`), queueProgress(item.download_progress, '下载进度'));
+    const end = el('div', 'row-end');
+    end.append(jobBadge(item.status || 'unknown'), iconButton('查看文件传输详情', 'info', () => showDetail('文件传输', title, item)));
+    row.append(main, end); return row;
+  }
+  function messageGroupTitle(group) {
+    const source = group.chat_title ? `频道「${group.chat_title}」` : group.chat_id !== null && group.chat_id !== undefined ? `频道 ${group.chat_id}` : '来源未知';
+    const message = group.message_id !== null && group.message_id !== undefined ? `消息 ID ${group.message_id}` : group.media_group_id ? '消息主 ID 未知' : '独立批次';
+    return `${source} · ${message}`;
+  }
+  function messageGroupRow(group, kind) {
+    const row = el('article', 'message-group'); row.dataset.groupId = String(group.id);
+    const head = el('div', 'group-heading'); const main = el('div', 'row-main');
+    const key = `${kind}:${group.id}`; const expanded = state.expandedGroups.has(key);
+    const body = el('div', 'group-body'); body.id = `queue-${kind}-${encodeURIComponent(group.id)}`; body.hidden = !expanded;
+    const toggle = button(messageGroupTitle(group), 'chevron', node => {
+      const open = node.getAttribute('aria-expanded') !== 'true';
+      if (open) state.expandedGroups.add(key); else state.expandedGroups.delete(key);
+      node.setAttribute('aria-expanded', String(open)); body.hidden = !open;
+    }, 'group-toggle');
+    toggle.setAttribute('aria-expanded', String(expanded)); toggle.setAttribute('aria-controls', body.id);
+    main.append(toggle);
+    const meta = [`${group.files.length} 个文件`];
+    if (group.chat_id !== null && group.chat_id !== undefined) meta.push(`频道 ID ${group.chat_id}`);
+    if (group.media_group_id) meta.push(`媒体组 ${group.media_group_id}`);
+    if (Array.isArray(group.message_ids) && group.message_ids.length > 1) meta.push(`成员消息 ID ${group.message_ids.join('、')}`);
+    if (kind === 'jobs') meta.push(`${group.jobs.length} 个处理任务`);
+    main.append(el('p', 'row-subtitle', meta.join(' · ')), el('p', 'row-subtitle', byteSummary(group)), queueProgress(group.download_progress, '下载进度', 'group-download-progress'));
+    if (kind === 'jobs') {
+      if (knownNumber(group.progress)) main.append(queueProgress(group.progress, '任务流程进度'));
+      if (group.step) main.append(el('p', 'row-subtitle', `当前步骤：${group.step}（流程进度不代表下载字节）`));
+      const errors = new Map();
+      for (const entry of [...(Array.isArray(group.errors) ? group.errors : []), ...group.jobs.filter(job => job.error || job.failure_reason).map(job => ({ job_id: job.id, error: job.error || job.failure_reason }))]) {
+        if (!isObject(entry) || !entry.error) continue;
+        errors.set(`${entry.job_id}:${printable(entry.error)}`, entry);
+      }
+      for (const entry of errors.values()) main.append(el('p', 'error-reason', `任务 ${printable(entry.job_id)}：${printable(entry.error)}`));
+    }
+    const end = el('div', 'row-end');
+    end.append(jobBadge(group.status || 'unknown'));
+    if (kind === 'downloads') {
+      const cancelControls = compactCancelControls(group);
+      if (cancelControls) end.append(cancelControls);
+    }
+    end.append(iconButton('查看消息组详情', 'info', () => showDetail('消息队列', messageGroupTitle(group), group)));
+    head.append(main, end); row.append(head);
+    if (group.files.length) body.append(el('h3', 'group-section-title', '逐文件下载进度'), ...group.files.map(queueFileRow));
+    else body.append(el('p', 'group-empty', '未报告文件清单；不会用任务流程进度推算下载进度。'));
+    if (kind === 'jobs') {
+      const cancellableIds = own(group, 'cancellable_job_ids') ? new Set(group.cancellable_job_ids.map(id => String(id))) : null;
+      const cancellingIds = own(group, 'cancelling_job_ids') ? new Set(group.cancelling_job_ids.map(id => String(id))) : null;
+      body.append(el('h3', 'group-section-title', '真实子任务 · 可分别查看详情、取消与重试'), ...group.jobs.map(job => jobRow(job, false, { cancellableIds, cancellingIds })));
+    }
+    row.append(body); return row;
+  }
+  function renderDownloads() {
+    renderDownloadState();
+    const target = $('downloads-list');
+    if (!resourceReady('downloads', target)) { setText('download-speed', '—'); setText('download-count', '—'); return; }
+    const body = state.data.downloads;
+    if (Array.isArray(body.message_groups)) {
+      setText('download-speed', formatSpeed(body.download_speed));
+      setText('download-count', `${body.message_groups.length} 组 · ${body.message_groups.reduce((count, group) => count + group.files.length, 0)} 个文件`);
+      if (!body.message_groups.length) empty(target, '当前没有消息下载', '新任务开始后，这里按频道与消息展示实际文件进度。', 'download');
+      else target.replaceChildren(...body.message_groups.map(group => messageGroupRow(group, 'downloads')));
+      return;
+    }
+    setText('download-speed', formatSpeed(body.download_speed)); setText('download-count', `${body.downloads.length} 个文件`);
+    if (!body.downloads.length) { empty(target, '当前没有文件传输', '新任务开始下载后，这里会显示实际文件进度。', 'download'); return; }
+    target.replaceChildren(...body.downloads.map(item => {
+      const row = el('div', 'data-row'); const symbol = el('span', 'row-symbol'); symbol.append(icon('download'));
+      const main = el('div', 'row-main'); main.append(el('span', 'row-title', item.filename || item.file_name || item.name || `媒体 ${printable(item.id)}`));
+      main.append(el('p', 'row-subtitle', [item.chat_title || item.chat || item.chat_id, item.total_size !== undefined ? formatBytes(item.total_size) : null, item.download_speed !== undefined ? formatSpeed(item.download_speed) : null].filter(v => v !== undefined && v !== null && v !== '').join(' · ')));
+      const raw = item.download_progress !== undefined ? item.download_progress : item.progress;
+      const percent = typeof raw === 'number' || typeof raw === 'string' && raw.trim() !== '' ? Number(String(raw).replace('%', '')) : NaN;
+      if (Number.isFinite(percent)) {
+        const progress = el('div', 'progress'); const bar = el('progress'); bar.max = 100; bar.value = Math.max(0, Math.min(100, percent)); bar.setAttribute('aria-label', `下载进度 ${percent.toFixed(1)}%`);
+        progress.append(bar, el('span', '', `${percent.toFixed(1)}%`)); main.append(progress);
+      }
+      row.append(symbol, main, iconButton('查看文件传输详情', 'info', () => showDetail('文件传输', item.filename || item.file_name || '下载记录', item))); return row;
+    }));
+  }
+  function jobId(job) { const id = job && (job.id !== undefined && job.id !== null ? job.id : job.job_id); return id === undefined || id === null || id === '' ? null : String(id); }
+  function jobCancelContext(job, id) {
+    const source = job.chat_title || job.source_title || job.channel_title || job.chat_id;
+    const message = job.message_id !== undefined && job.message_id !== null ? `消息 ${job.message_id}` : '';
+    return [source ? `来源 ${source}` : '', message].filter(Boolean).join(' · ') || '来源与消息上下文未报告';
+  }
+  function jobContextRecord(original, actual) {
+    const merged = { ...(original || {}) };
+    for (const [key, value] of Object.entries(actual || {})) if (value !== null && value !== undefined && value !== '') merged[key] = value;
+    return merged;
+  }
+  function compactCancelControls(group) {
+    if (!Array.isArray(group.cancellable_job_ids) && !Array.isArray(group.cancelling_job_ids)) return null;
+    const cancellableIds = new Set((group.cancellable_job_ids || []).map(id => String(id)));
+    const cancellingIds = new Set((group.cancelling_job_ids || []).map(id => String(id)));
+    const controls = el('span', 'job-actions');
+    for (const id of new Set([...cancellableIds, ...cancellingIds])) {
+      const cancelling = cancellingIds.has(id);
+      const pending = state.cancelPending.has(id);
+      const node = button(pending ? '正在取消…' : cancelling ? '正在取消' : '取消任务', 'close', actionNode => run(actionNode, () => cancelJob({ id, chat_title: group.chat_title, chat_id: group.chat_id, message_id: group.message_id })), 'button small danger');
+      node.dataset.jobId = id; node.setAttribute('aria-label', `${pending ? '正在取消' : cancelling ? '正在取消' : '取消任务'} ${id}`);
+      node.disabled = pending || cancelling || !cancellableIds.has(id);
+      if (cancelling) node.title = '取消请求已接受，等待服务端完成；不可重复提交。';
+      if (pending || cancelling) { const spinner = el('span', 'spinner button-spinner'); spinner.setAttribute('aria-hidden', 'true'); node.prepend(spinner); node.setAttribute('aria-busy', 'true'); }
+      controls.append(node);
+    }
+    return controls.children.length ? controls : null;
+  }
+  function jobRow(job, compact = false, { cancellableIds = null, cancellingIds = null } = {}) {
+    const id = jobId(job);
+    const status = id && cancellingIds && cancellingIds.has(id) ? 'cancelling' : job.status;
+    const row = el('div', 'data-row'); const symbol = el('span', 'row-symbol'); symbol.append(icon(status === 'completed' ? 'check' : 'file'));
+    const main = el('div', 'row-main');
+    const title = job.title || job.chat_title || job.source_title || job.channel_title || `${job.kind === 'backfill' || job.type === 'backfill' ? '历史补采' : '消息处理'} · ${printable(job.id || job.job_id)}`;
+    main.append(el('span', 'row-title', title), el('p', 'row-subtitle', [!compact ? `任务 ${printable(id)}` : '', job.chat_id ? `来源 ${job.chat_id}` : '', job.message_id ? `消息 ${job.message_id}` : '', formatTime(job.updated_at || job.created_at || job.time)].filter(Boolean).join(' · ')));
+    const reason = job.error || job.failure_reason || job.reason;
+    if (reason) main.append(el('p', ['failed', 'interrupted'].includes(status) ? 'error-reason' : 'row-subtitle', printable(reason)));
+    if (!compact && typeof job.progress === 'number' && Number.isFinite(job.progress)) {
+      const progress = el('div', 'progress');
+      const bar = el('progress'); bar.max = 100; bar.value = Math.max(0, Math.min(100, job.progress));
+      bar.setAttribute('aria-label', `任务进度 ${job.progress.toFixed(1)}%`);
+      progress.append(bar, el('span', '', `${job.progress.toFixed(1)}%`)); main.append(progress);
+    }
+    if (!compact && job.step) main.append(el('p', 'row-subtitle', job.step === 'waiting_connection' ? '等待 Telegram 连接' : `当前步骤：${job.step}`));
+    const end = el('div', 'row-end'); end.append(jobBadge(status));
+    if (!compact && ['failed', 'interrupted'].includes(status)) {
+      const retry = button('重试', 'refresh', node => run(node, () => retryJob(job)), 'button small');
+      retry.disabled = state.retryPending.has(id); end.append(retry);
+    }
+    if (!compact && id) {
+      const listedAsCancellable = cancellableIds === null || cancellableIds.has(id);
+      const cancellable = ['queued', 'running', 'downloading'].includes(status) && listedAsCancellable;
+      const organizing = status === 'organizing';
+      const cancelling = status === 'cancelling';
+      if (cancellable || organizing || cancelling || state.cancelPending.has(id)) {
+        const actions = el('span', 'job-actions');
+        const label = state.cancelPending.has(id) ? '正在取消…' : cancelling ? '正在取消' : organizing ? '不可取消' : '取消任务';
+        const cancel = button(label, 'close', node => run(node, () => cancelJob(job)), 'button small danger');
+        cancel.dataset.jobId = id; cancel.setAttribute('aria-label', `${label} ${id}`);
+        const disabled = state.cancelPending.has(id) || organizing || cancelling || !cancellable;
+        cancel.disabled = disabled;
+        if (organizing) cancel.title = '整理发布进行中，为保证原子发布不可取消。';
+        if (cancelling) cancel.title = '取消请求已接受，等待服务端完成；不可重复提交。';
+        if (state.cancelPending.has(id) || cancelling) { const spinner = el('span', 'spinner button-spinner'); spinner.setAttribute('aria-hidden', 'true'); cancel.prepend(spinner); cancel.setAttribute('aria-busy', 'true'); }
+        actions.append(cancel);
+        if (organizing) actions.append(el('span', 'field-help', '整理发布进行中，为保证原子发布不可取消。'));
+        end.append(actions);
+      }
+    }
+    end.append(iconButton('查看任务详情', 'chevron', () => showDetail('处理任务', title, job)));
+    row.append(symbol, main, end); return row;
+  }
+  function exactJob(body, id, action) {
+    const actual = body && body.job !== undefined ? body.job : body;
+    const actualId = jobId(actual);
+    if (!isObject(actual) || actualId !== id) throw new Error(`${action}返回了错误的任务 ID，期望 ${id}，未确认目标任务。`);
+    if (typeof actual.status !== 'string' || !actual.status) throw new Error(`${action}未返回任务 ${id} 的有效状态，未确认结果。`);
+    return actual;
+  }
+  async function readExactJob(id) { return exactJob(await api(`/jobs/${encodeURIComponent(id)}`), id, '任务读回'); }
+  async function reconcileCancelView() {
+    const results = await Promise.allSettled([loadResource('jobs', { strict: true }), loadResource('downloads', { strict: true })]);
+    const failed = results.find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
+  }
+  async function cancelJob(job) {
+    const id = jobId(job);
+    if (!id || state.cancelPending.has(id)) return;
+    // Lock by stable ID before the exact read; polling replaces the DOM.
+    state.cancelPending.add(id); state.serial.jobs = (state.serial.jobs || 0) + 1; renderJobs();
+    try {
+      let latest;
+      try { latest = await readExactJob(id); }
+      catch (error) {
+        try { await reconcileCancelView(); } catch (reconcileError) { error = new Error(`${error.message}；刷新队列核对也失败：${reconcileError.message}`); }
+        throw error;
+      }
+      const status = latest.status;
+      if (!['queued', 'running', 'downloading'].includes(status)) {
+        if (status === 'organizing') throw new Error(`任务 ${id} 当前为整理中：为保证原子发布不可取消。`);
+        if (status === 'cancelling') throw new Error(`任务 ${id} 的取消请求已接受，正在等待完成。`);
+        throw new Error(`任务 ${id} 当前为${JOB_LABELS[status] || printable(status)}，不可取消。`);
+      }
+      const context = jobCancelContext(jobContextRecord(job, latest), id);
+      if (!window.confirm(`取消任务 ${id}？\n\n${context}\n\n仅取消这一项真实处理任务，不会删除文件、缓存或 Telegram 消息。`)) return;
+      let requestError = null;
+      try {
+        const response = await api(`/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
+        const accepted = exactJob(response, id, '取消请求');
+        if (!['cancelling', 'cancelled'].includes(accepted.status)) throw new Error(`取消请求返回了未接受的状态 ${printable(accepted.status)}，未确认取消。`);
+      } catch (error) { requestError = error; }
+      try { latest = await readExactJob(id); }
+      catch (error) {
+        try { await reconcileCancelView(); } catch (reconcileError) { error = new Error(`${error.message}；刷新队列核对也失败：${reconcileError.message}`); }
+        throw new Error(`${requestError ? `取消请求失败：${requestError.message}；` : ''}任务 ${id} 取消结果未确认：精确读回失败：${error.message}`);
+      }
+      if (requestError) {
+        await reconcileCancelView();
+        throw new Error(`取消请求失败：${requestError.message}；已重新读取任务 ${id}，当前状态为${JOB_LABELS[latest.status] || latest.status}，未将请求视为成功。`);
+      }
+      if (!['cancelling', 'cancelled'].includes(latest.status)) {
+        await reconcileCancelView();
+        throw new Error(`取消请求已返回，但任务 ${id} 精确读回状态为${JOB_LABELS[latest.status] || latest.status}，未确认取消。`);
+      }
+      await reconcileCancelView();
+      if (latest.status === 'cancelled') toast(`任务 ${id} 已取消。`);
+      else toast(`已接受任务 ${id} 的取消请求，等待服务端完成。`);
+    } finally {
+      state.cancelPending.delete(id);
+      renderJobs(); renderDownloads();
+    }
+  }
+  function renderJobs() {
+    const target = $('jobs-list');
+    if (!resourceReady('jobs', target)) { $('jobs-pagination').replaceChildren(); return; }
+    const body = state.data.jobs;
+    if (!body.jobs.length) empty(target, '此范围内没有任务', '尝试其他状态筛选，或为来源创建一次历史补采。', 'layers');
+    else target.replaceChildren(...body.jobs.map(job => body.group_by === 'message' ? messageGroupRow(job, 'jobs') : jobRow(job)));
+    renderPagination($('jobs-pagination'), body.total, state.jobOffset, body.jobs.length, PAGE_SIZE, offset => { state.jobOffset = offset; void loadResource('jobs'); }, body.group_by === 'message' ? '组消息 / 独立批次' : '条');
+  }
+  function renderPagination(target, total, offset, count, size, change, unit = '条') {
+    target.replaceChildren();
+    target.append(el('span', '', `共 ${total} ${unit}${count ? ` · 当前 ${offset + 1}–${offset + count}` : ''}`));
+    const previous = button('上一页', null, () => change(Math.max(0, offset - size)), 'button small'); previous.disabled = offset === 0;
+    const next = button('下一页', null, () => change(offset + size), 'button small'); next.disabled = offset + count >= total || count === 0;
+    target.append(previous, next);
+  }
+  async function retryJob(job) {
+    const id = job.id || job.job_id;
+    const key = String(id);
+    if (state.retryPending.has(key)) return;
+    state.retryPending.add(key);
+    try {
+      await api(`/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST' });
+      // The implemented detail route avoids losing older jobs outside a list page.
+      const verification = await api(`/jobs/${encodeURIComponent(id)}`);
+      const actual = verification.job || verification;
+      if (String(actual.id || actual.job_id) !== String(id) || !actual.status) throw new Error('重试请求已返回，但未能读回该任务 ID，请刷新队列。');
+      if (actual.status === 'failed' || actual.status === 'interrupted') throw new Error(`任务重试后状态仍为${JOB_LABELS[actual.status]}：${printable(actual.error || actual.reason, '请查看详情')}`);
+      await loadResource('jobs', { strict: true }); toast(`已重新提交任务 ${id}。`);
+    } finally { state.retryPending.delete(key); renderJobs(); }
+  }
+  function renderArchives() {
+    const target = $('archives-list');
+    if (!resourceReady('archives', target)) { $('archives-pagination').replaceChildren(); return; }
+    const body = state.data.archives;
+    const query = $('archive-search').value.trim().toLocaleLowerCase();
+    const items = body.archives.filter(item => `${printable(item.title, '')} ${printable(item.author, '')}`.toLocaleLowerCase().includes(query));
+    setText('archive-summary', `共 ${body.total} 部作品${query ? ` · 当前页匹配 ${items.length} 部` : ''}`);
+    if (!items.length) empty(target, query ? '当前页没有匹配的作品' : '作品库还是空的', query ? '请尝试其他关键词或切换页面。' : '启用整理插件后，完整发布的作品将出现在这里；普通下载文件不会被当作归档作品。', 'archive');
+    else target.replaceChildren(...items.map(item => {
+      const card = el('article', 'archive-card');
+      const poster = button('', null, () => archiveDetail(item), 'poster-button'); poster.setAttribute('aria-label', `查看作品：${printable(item.title)}`);
+      const fallback = () => { const node = el('span', 'poster-placeholder'); node.append(icon('image'), el('span', '', '暂无可用封面')); poster.replaceChildren(node); };
+      const url = safePosterURL(item.poster_url, location.origin);
+      if (url) { const image = el('img'); image.src = url; image.alt = `${printable(item.title)}的封面`; image.loading = 'lazy'; image.decoding = 'async'; image.addEventListener('error', fallback, { once: true }); poster.append(image); }
+      else fallback();
+      const copy = el('div', 'archive-copy'); copy.append(el('h3', '', printable(item.title, '未命名作品')), el('p', 'archive-author', printable(item.author, '未报告作者')));
+      if (item.plot) copy.append(el('p', 'archive-plot', item.plot));
+      copy.append(button('作品详情 →', null, () => archiveDetail(item), 'text-link'), archiveDeleteControls(item)); card.append(poster, copy); return card;
+    }));
+    renderPagination($('archives-pagination'), body.total, state.archiveOffset, body.archives.length, ARCHIVE_SIZE, offset => { state.archiveOffset = offset; void loadResource('archives'); });
+    if (state.archiveBusy) $('archives-pagination').querySelectorAll('button').forEach(node => { node.disabled = true; });
+  }
+  function archiveKey(item) { return JSON.stringify([item.job_id, item.index]); }
+  function archiveDeleteReason(item) {
+    if (item.deletable !== true) return printable(item.deletion_reason, '兼容记录：作品文件夹不存在或路径不安全，不可删除。');
+    if (typeof item.deletion_revision !== 'string' || !/^[0-9a-f]{64}$/.test(item.deletion_revision)) return '缺少有效删除版本令牌（revision），请重新读取；仍缺少时不可安全删除。';
+    if (typeof item.job_id !== 'string' || !item.job_id || !Number.isSafeInteger(item.index) || item.index < 0) return '缺少有效的任务 ID / 作品序号，不可安全删除。';
+    return '';
+  }
+  function archiveDeleteControls(item) {
+    const actions = el('div', 'archive-delete-controls');
+    const reason = archiveDeleteReason(item);
+    const node = button(state.archiveBusy === archiveKey(item) ? '正在删除并核对…' : '删除记录及本地整理文件', 'trash', node => run(node, () => deleteArchive(item)), 'button small danger archive-delete');
+    node.disabled = !!reason || !!state.archiveBusy || !!state.errors.archives;
+    if (state.archiveBusy === archiveKey(item)) node.setAttribute('aria-busy', 'true');
+    if (reason) node.title = reason;
+    actions.append(node);
+    if (reason) actions.append(el('p', 'field-help', reason));
+    return actions;
+  }
+  async function reconcileArchiveDeletion(selected) {
+    // Read every page: absence on just the old page is not proof of deletion
+    // when concurrent additions or removals shift the pagination boundary.
+    const identities = new Set(), records = []; let total = null, present = false;
+    for (let offset = 0; total === null || offset < total; offset += ARCHIVE_VERIFY_SIZE) {
+      const body = validateCollection('archives', await api(`/archives?${new URLSearchParams({ limit: ARCHIVE_VERIFY_SIZE, offset })}`));
+      if ((total !== null && body.total !== total) || body.archives.length !== Math.min(ARCHIVE_VERIFY_SIZE, Math.max(0, body.total - offset))) throw new Error('归档 total / 分页在核对期间发生变化，请重新读取确认；不能确认删除结果。');
+      total = body.total;
+      for (const item of body.archives) {
+        const key = archiveKey(item);
+        if (identities.has(key)) throw new Error('归档分页出现重复记录，列表可能正在变化，不能确认删除结果。请重新读取核对。');
+        identities.add(key); records.push(item);
+      }
+      const match = body.archives.find(item => archiveKey(item) === archiveKey(selected) || selected.directory && item.directory === selected.directory);
+      if (match) present = true;
+    }
+    state.archiveOffset = total ? Math.min(state.archiveOffset, Math.floor((total - 1) / ARCHIVE_SIZE) * ARCHIVE_SIZE) : 0;
+    state.data.archives = { archives: records.slice(state.archiveOffset, state.archiveOffset + ARCHIVE_SIZE), total };
+    delete state.errors.archives;
+    return { present, records };
+  }
+  async function deleteArchive(item) {
+    if (state.archiveBusy) return;
+    const reason = archiveDeleteReason(item);
+    if (reason) throw new Error(reason);
+    const latest = (collection('archives') || []).find(entry => archiveKey(entry) === archiveKey(item));
+    if (state.errors.archives || !latest || latest.deletion_revision !== item.deletion_revision || archiveDeleteReason(latest)) throw new Error('作品记录已变化或未能重新核实，请刷新作品列表后再删除。');
+    if (!window.confirm(`删除记录及本地整理文件？\n\n作品：${printable(item.title, '未命名作品')}\n目录：${printable(item.directory)}\n\n仅删除这一项作品的归档记录及其本地整理文件，不可撤销。\n不会删除同消息的兄弟作品、原下载缓存或 Telegram 消息。`)) return;
+    state.archiveBusy = archiveKey(item);
+    state.serial.archives = (state.serial.archives || 0) + 1; state.pending.archives = false;
+    renderArchives();
+    if ($('detail-dialog').open && state.archiveDetailKey === archiveKey(item)) archiveDetail(item);
+    let requestError = null, verification = null;
+    try {
+      try {
+        await api(`/archives/${encodeURIComponent(item.job_id)}/${item.index}`, { method: 'DELETE', body: { delete_files: true, expected_revision: item.deletion_revision } });
+      } catch (error) { requestError = error; }
+      try { verification = await reconcileArchiveDeletion(item); }
+      catch (error) {
+        state.errors.archives = error.message;
+        throw new Error(`${requestError ? `${requestError.message}；` : ''}删除结果未确认，刷新核对失败：${error.message} 不要重复提交。`);
+      }
+      if (!verification.present && $('detail-dialog').open && state.archiveDetailKey === archiveKey(item)) { $('detail-dialog').close(); state.archiveDetailKey = null; }
+      if (requestError) throw new Error(`${requestError.message}；已刷新核对：${verification.present ? '列表仍包含所选作品。' : '所选作品已不在归档列表中，请核对本地目录，不要重复提交。'}`);
+      if (verification.present) throw new Error('删除请求已返回，但刷新核对后所选作品仍在归档列表中；未确认删除，请检查后再操作。');
+      toast(`已删除「${printable(item.title)}」的记录及本地整理文件，并重新读取确认。其他作品、原下载缓存和 Telegram 消息均不受影响。`);
+    } finally {
+      state.archiveBusy = null; renderArchives();
+      if ($('detail-dialog').open && state.archiveDetailKey) {
+        const detailItem = verification && verification.records.find(entry => archiveKey(entry) === state.archiveDetailKey);
+        if (detailItem) archiveDetail(detailItem);
+        else $('detail-body').replaceChildren(el('p', 'error-reason', '删除结果尚未确认，请关闭详情并重新读取归档列表。'));
+      }
+      if (state.page === 'overview') renderOverview();
+    }
+  }
+  function showDetail(kicker, title, value) {
+    state.archiveDetailKey = null;
+    setText('detail-kicker', kicker); setText('detail-title', printable(title));
+    const pre = el('pre', 'detail-data', JSON.stringify(value, null, 2)); $('detail-body').replaceChildren(pre); $('detail-dialog').showModal();
+  }
+  function archiveDetail(item) {
+    state.archiveDetailKey = archiveKey(item);
+    setText('detail-kicker', '归档作品'); setText('detail-title', printable(item.title));
+    const info = el('div'); definition(info, [['作者', item.author], ['归档目录', item.directory], ['来源任务', item.job_id], ['作品序号', item.index]]);
+    $('detail-body').replaceChildren(info, el('p', 'detail-plot', printable(item.plot, '暂无简介')), archiveDeleteControls(item), el('pre', 'detail-data', JSON.stringify(item, null, 2)));
+    if (!$('detail-dialog').open) $('detail-dialog').showModal();
+  }
+
+  function renderPlugins() {
+    const target = $('plugins-list');
+    if (!resourceReady('plugins', target)) return;
+    const plugins = collection('plugins');
+    if (!plugins.length) { empty(target, '暂无整理插件', '新增规则后，可在监听任务中选择。', 'code'); return; }
+    target.replaceChildren(...plugins.map(plugin => {
+      const node = button('', null, buttonNode => run(buttonNode, () => selectPlugin(plugin.id), 'plugin-error'), 'plugin-choice');
+      node.disabled = state.pluginBusy;
+      node.setAttribute('aria-pressed', String(!!state.plugin && !state.plugin.isNew && String(state.plugin.record.id) === String(plugin.id)));
+      const copy = el('span', 'plugin-choice-copy'); copy.append(el('strong', '', plugin.name || plugin.id), el('small', 'mono', `${plugin.filename || plugin.id} · v${plugin.version}`)); node.append(icon('code'), copy); return node;
+    }));
+  }
+  function pluginSnapshot() { return { id: $('plugin-id').value.trim(), name: $('plugin-name').value.trim(), filename: $('plugin-filename').value.trim(), code: $('plugin-code').value }; }
+  function pluginDirty() { return !!state.plugin && !deepEqual(pluginSnapshot(), state.plugin.base); }
+  function updatePluginDirty() {
+    const dirty = pluginDirty();
+    $('plugin-dirty').hidden = !dirty; $('plugin-nav-dirty').hidden = !dirty;
+    if (state.plugin) setText('plugin-editor-title', state.plugin.isNew ? '创建整理插件' : state.plugin.record.name || '脚本编辑器');
+  }
+  function confirmPluginLoss(message = '切换插件会丢弃未保存的脚本、名称或文件名，是否继续？') { return !pluginDirty() || window.confirm(message); }
+  function pluginRecord(body, expectedId) {
+    const record = isObject(body.plugin) ? body.plugin : body;
+    if (!isObject(record) || typeof record.code !== 'string' || record.id === undefined || record.version === undefined) throw new Error('插件 API 缺少 id / code / version，无法安全更新编辑器。');
+    if (expectedId !== undefined && String(record.id) !== String(expectedId)) throw new Error('插件读回的稳定 ID 不一致，已停止更新编辑器。');
+    return record;
+  }
+  function applyPlugin(record, { isNew = false, preserve = {} } = {}) {
+    state.plugin = { record, isNew, base: { id: String(record.id || ''), name: record.name || '', filename: record.filename || '', code: record.code || '' } };
+    const values = { ...state.plugin.base, ...preserve };
+    for (const [key, value] of Object.entries(values)) $(`plugin-${key}`).value = value;
+    $('plugin-id').readOnly = !isNew;
+    $('plugin-name').required = isNew;
+    $('plugin-filename').required = isNew;
+    $('plugin-empty').hidden = true; $('plugin-editor').hidden = false;
+    $('plugin-rename').disabled = state.pluginBusy || isNew; $('plugin-rollback').disabled = state.pluginBusy || isNew; $('plugin-preview').disabled = state.pluginBusy || isNew;
+    setText('plugin-save', isNew ? '创建插件' : '保存脚本');
+    setText('plugin-version-label', isNew ? '尚未创建 · ID 将在创建后固定' : `稳定 ID：${record.id} · 当前版本 v${record.version}`);
+    $('plugin-rollback-version').value = '';
+    const versions = record.versions || record.version_history || record.history;
+    setText('plugin-version-history', Array.isArray(versions) ? `已知历史版本：${versions.map(v => typeof v === 'object' ? v.version : v).join('、')}` : '输入已有历史版本号。不存在的版本会由服务端明确返回错误。');
+    updatePluginDirty(); renderPlugins();
+  }
+  async function selectPlugin(id) {
+    if (state.pluginBusy) throw new Error('插件正在保存，请稍后再切换。');
+    if (state.plugin && !state.plugin.isNew && String(state.plugin.record.id) === String(id)) return;
+    if (!confirmPluginLoss()) return;
+    const before = state.plugin ? pluginSnapshot() : null;
+    const serial = ++state.pluginRequest;
+    const record = pluginRecord(await api(`/plugins/${encodeURIComponent(id)}`), id);
+    if (serial !== state.pluginRequest) return;
+    if (!state.authenticated) return;
+    if (before && !deepEqual(before, pluginSnapshot()) && !window.confirm('读取插件期间编辑内容发生了变化。仍要切换并放弃这些修改吗？')) return;
+    applyPlugin(record); formError('plugin-error', ''); $('plugin-validation').hidden = true; $('preview-result').hidden = true;
+  }
+  function newPlugin() {
+    if (state.pluginBusy) { toast('插件正在保存，请稍后再新建。', true); return; }
+    if (!confirmPluginLoss('新建插件会丢弃当前未保存的修改，是否继续？')) return;
+    state.pluginRequest += 1;
+    applyPlugin({ id: '', name: '', filename: '', code: '', version: null }, { isNew: true });
+    formError('plugin-error', ''); $('plugin-validation').hidden = true; $('preview-result').hidden = true; $('plugin-id').focus();
+  }
+  function lockPlugin(locked) {
+    state.pluginBusy = locked;
+    $('plugin-fields').disabled = locked;
+    for (const id of ['plugin-new', 'plugin-save', 'plugin-discard', 'plugin-validate']) $(id).disabled = locked;
+    for (const id of ['plugin-rename', 'plugin-rollback', 'plugin-preview']) $(id).disabled = locked || !state.plugin || state.plugin.isNew;
+    renderPlugins();
+  }
+  async function savePlugin() {
+    if (state.pluginBusy) throw new Error('另一项插件写入尚未完成。');
+    if (!state.plugin) throw new Error('请先选择或新增插件。');
+    const draft = pluginSnapshot();
+    const create = state.plugin.isNew;
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(draft.id)) throw new Error('稳定 ID 需以字母或数字开头，限 64 位，可包含点、下划线或连字符。');
+    if (!draft.code.trim()) throw new Error('插件代码不能为空。');
+    if (create && (!draft.name || !draft.filename)) throw new Error('创建插件时，名称和文件名不能为空。');
+    if (create && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.py$/.test(draft.filename)) throw new Error('文件名需以字母或数字开头，仅使用字母、数字、点、下划线或连字符，并以 .py 结尾。');
+    const expectedVersion = state.plugin.record.version;
+    lockPlugin(true);
+    try {
+      await api(create ? '/plugins' : `/plugins/${encodeURIComponent(draft.id)}`, { method: create ? 'POST' : 'PUT', body: create ? draft : { code: draft.code, expected_version: expectedVersion } });
+      const record = pluginRecord(await api(`/plugins/${encodeURIComponent(draft.id)}`), draft.id);
+      if (record.code !== draft.code) throw new Error('保存请求已返回，但读回脚本与本次内容不同。草稿已保留，请检查版本冲突。');
+      applyPlugin(record, { preserve: create ? {} : { name: draft.name, filename: draft.filename } });
+      await loadResource('plugins', { strict: true });
+      toast(pluginDirty() ? `脚本已保存为 v${record.version}；名称或文件名尚未应用，请使用「应用重命名」。` : `插件已保存 · v${record.version}。`);
+    } finally { lockPlugin(false); }
+  }
+  async function renamePlugin() {
+    if (state.pluginBusy) throw new Error('另一项插件写入尚未完成。');
+    if (!state.plugin || state.plugin.isNew) throw new Error('请先创建插件。');
+    const draft = pluginSnapshot(); const id = state.plugin.record.id;
+    if (!draft.name || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.py$/.test(draft.filename)) throw new Error('请填写名称和安全的 ASCII .py 文件名。');
+    lockPlugin(true);
+    try {
+      await api(`/plugins/${encodeURIComponent(id)}/rename`, { method: 'POST', body: { name: draft.name, filename: draft.filename } });
+      const record = pluginRecord(await api(`/plugins/${encodeURIComponent(id)}`), id);
+      if (record.name !== draft.name || record.filename !== draft.filename) throw new Error('重命名后的读回值不一致，请刷新确认；当前脚本草稿仍保留。');
+      applyPlugin(record, { preserve: { code: draft.code } });
+      await loadResource('plugins', { strict: true });
+      toast(pluginDirty() ? '已应用重命名，稳定 ID 不变；未保存的脚本仍保留。' : '已应用重命名，稳定 ID 不变。');
+    } finally { lockPlugin(false); }
+  }
+  async function discardPlugin() {
+    if (state.pluginBusy) throw new Error('插件正在写入，暂时不能放弃修改。');
+    if (!state.plugin || !confirmPluginLoss('确定放弃未保存的脚本、名称和文件名？')) return;
+    if (state.plugin.isNew) { state.plugin = null; $('plugin-editor').hidden = true; $('plugin-empty').hidden = false; updatePluginDirty(); renderPlugins(); return; }
+    const id = state.plugin.record.id;
+    const record = pluginRecord(await api(`/plugins/${encodeURIComponent(id)}`), id);
+    applyPlugin(record); formError('plugin-error', ''); toast('已重新读取保存的插件版本。');
+  }
+  async function validatePlugin() {
+    const code = $('plugin-code').value;
+    if (!code.trim()) throw new Error('请先输入脚本。');
+    const body = await api('/plugins/validate', { method: 'POST', body: { code } });
+    if (typeof body.valid !== 'boolean' || !Array.isArray(body.errors)) throw new Error('校验 API 缺少 valid / errors，无法判断结果。');
+    const target = $('plugin-validation'); target.hidden = false; target.className = `result-box ${body.valid ? 'success' : 'danger'}`;
+    target.replaceChildren(el('strong', '', body.valid ? '脚本校验通过' : '脚本校验未通过'));
+    if (body.errors.length) target.append(el('pre', '', body.errors.join('\n')));
+    target.append(el('p', 'field-help', '校验不会保存脚本或写入作品。'));
+  }
+  async function rollbackPlugin() {
+    if (state.pluginBusy) throw new Error('另一项插件写入尚未完成。');
+    if (!state.plugin || state.plugin.isNew) throw new Error('请先选择已保存的插件。');
+    const version = optionalInteger($('plugin-rollback-version').value, '历史版本');
+    if (!version) throw new Error('请输入要回退的历史版本号。');
+    if (!confirmPluginLoss('版本回退将替换未保存的编辑内容，是否继续？')) return;
+    if (!window.confirm(`读取历史版本 v${version} 并生成一个新版本？\n当前排队任务仍按各自固定的插件版本执行。`)) return;
+    const id = state.plugin.record.id;
+    lockPlugin(true);
+    try {
+      await api(`/plugins/${encodeURIComponent(id)}/rollback`, { method: 'POST', body: { version } });
+      const record = pluginRecord(await api(`/plugins/${encodeURIComponent(id)}`), id);
+      applyPlugin(record); await loadResource('plugins', { strict: true }); $('preview-result').hidden = true; toast(`已回退历史版本 v${version}，当前版本为 v${record.version}。`);
+    } finally { lockPlugin(false); }
+  }
+  async function previewPlugin() {
+    if (!state.plugin || state.plugin.isNew) throw new Error('请先创建插件，再预览实际文案。');
+    const source = parseObject($('preview-message').value || '{}', '来源字段');
+    let media;
+    try { media = JSON.parse($('preview-media').value || '[]'); } catch (error) { throw new Error(`媒体清单格式错误：${error.message}`); }
+    if (!Array.isArray(media) || media.some(item => !isObject(item) || item.id === undefined || !item.type)) throw new Error('媒体清单需为数组，每项至少提供实际 id 与 type。');
+    assertSafeKeys(media);
+    const caption = $('preview-caption').value;
+    if (!caption.trim()) throw new Error('请粘贴实际 caption 文案。');
+    const body = { ...source, caption, media };
+    if ($('plugin-code').value !== state.plugin.base.code) body.code = $('plugin-code').value;
+    const result = await api(`/plugins/${encodeURIComponent(state.plugin.record.id)}/preview`, { method: 'POST', body });
+    if (!isObject(result.metadata) || !Array.isArray(result.items)) throw new Error('预览 API 缺少 metadata / items，不能构造输出计划。');
+    const target = $('preview-result'); target.hidden = false;
+    const metadata = el('dl', 'preview-metadata');
+    for (const [label, key] of [['标题', 'title'], ['作者（文案解析）', 'author'], ['简介', 'plot']]) metadata.append(el('dt', '', label), el('dd', '', printable(result.metadata[key], '未解析到')));
+    target.replaceChildren(el('h3', '', '文案解析结果'), metadata, el('h3', '', `输出计划 · ${result.items.length} 项`));
+    for (const item of result.items) {
+      const node = el('div', 'plan-item'); node.append(el('strong', '', printable(item.title)), el('p', '', `作者：${printable(item.author)} · 视频：${printable(item.video_id)} · 封面：${printable(item.poster_id)}`));
+      if (item.directory) node.append(el('p', 'mono', item.directory));
+      node.append(el('pre', '', JSON.stringify(item, null, 2))); target.append(node);
+    }
+    if (!result.items.length) target.append(el('p', 'field-help', '此文案没有可用的输出项。请检查实际媒体与规则要求。'));
+    target.append(el('p', 'field-help', `插件 ${printable(result.plugin_id)} · 版本 ${printable(result.plugin_version)}${own(body, 'code') ? ' · 含未保存脚本' : ''}。仅预览，未写入文件。`));
+  }
+
+  // Paths mirror existing application configuration; absent values are never
+  // written merely because the control rendered an empty field.
+  const SETTINGS_SCHEMA = [
+    ['下载与存储', '原下载器常用参数，监听来源在任务页面单独管理。', [
+      ['save_path', '下载保存目录', 'text'], ['max_download_task', '最大并行下载任务', 'integer'],
+      ['max_concurrent_transmissions', '并行传输数', 'integer'], ['start_timeout', '启动超时（秒）', 'integer'],
+      ['file_path_prefix', '目录层级字段', 'list', '逗号分隔，例如 chat_title、media_datetime、media_type。'],
+      ['file_name_prefix', '文件名前缀字段', 'list', '沿用原配置支持的字段顺序，逗号分隔。'],
+      ['file_name_prefix_split', '文件名前缀分隔符', 'text'], ['date_format', '目录日期格式', 'text'],
+      ['media_types', '默认媒体类型', 'media'], ['file_formats', '媒体扩展名规则（JSON 对象）', 'json'],
+      ['hide_file_name', '隐藏文件名', 'boolean'], ['drop_no_audio_video', '跳过无音轨视频', 'boolean'], ['enable_download_txt', '下载文本内容', 'boolean'],
+    ]],
+    ['连接与管理', 'API ID 为正整数；敏感凭据永不回显，新值留空保留原值。', [
+      ['api_id', 'Telegram API ID', 'integer'], ['api_hash', 'Telegram API Hash', 'password'], ['bot_token', 'Bot Token', 'password'], ['web_login_secret', '网页管理密码', 'password'],
+      ['web_host', '管理服务监听地址', 'text'], ['web_port', '管理服务端口', 'integer'],
+      ['language', '项目语言', 'text', '沿用原项目语言代码，例如 EN / ZH。'], ['log_level', '日志级别', 'select', '', ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL']],
+      ['allowed_user_ids', '允许的 Bot 用户 ID', 'ids', '逗号或换行分隔。'], ['debug_web', 'Web 调试模式', 'boolean'], ['restart_program', '允许程序自动重启', 'boolean'],
+    ]],
+    ['网络代理', '字段保留原项目 proxy 结构，修改后通常需要重启。', [
+      ['proxy.enabled', '启用代理', 'boolean'], ['proxy.scheme', '代理协议', 'text'], ['proxy.hostname', '代理主机', 'text'], ['proxy.port', '代理端口', 'integer'], ['proxy.username', '代理用户名', 'text'], ['proxy.password', '代理密码', 'password'],
+    ]],
+    ['上传与转存', '沿用原项目上传适配器及配置，不在网页内启动外部程序。', [
+      ['upload_drive.enable_upload_file', '启用云盘上传', 'boolean'], ['upload_drive.upload_adapter', '上传适配器', 'text'], ['upload_drive.rclone_path', 'rclone 可执行文件路径', 'text'], ['upload_drive.remote_dir', '云盘目标目录', 'text'], ['upload_drive.before_upload_file_zip', '上传前打包', 'boolean'], ['upload_drive.after_upload_file_delete', '上传后删除本地文件', 'boolean'], ['after_upload_telegram_delete', '转存 Telegram 后删除本地文件', 'boolean'],
+    ]],
+  ];
+  function settingDisplay(value, type) {
+    if (type === 'password') return '';
+    if (type === 'boolean') return value === true;
+    if (type === 'media') return Array.isArray(value) ? value : [];
+    if (['list', 'ids'].includes(type)) return Array.isArray(value) ? value.join(', ') : printable(value, '');
+    if (type === 'json') return value === undefined ? '' : JSON.stringify(value, null, 2);
+    return printable(value, '');
+  }
+  function discoverSecrets(value, configured, prefix = '') {
+    const result = [];
+    if (!isObject(value)) return result;
+    for (const [key, child] of Object.entries(value)) {
+      const path = prefix ? `${prefix}.${key}` : key;
+      if (isSecretPath(path, configured) || isMasked(child)) result.push(path);
+      else if (isObject(child)) result.push(...discoverSecrets(child, configured, path));
+    }
+    return result;
+  }
+  function settingsField(definition, settings, configured) {
+    const [path, label, suppliedType, help = '', options = []] = definition;
+    const secret = suppliedType === 'password' || isSecretPath(path, configured) || isMasked(getPath(settings, path));
+    const type = secret ? 'password' : suppliedType;
+    const wrapper = el('div', `field${['json', 'media', 'ids'].includes(type) ? ' full-span' : ''}`);
+    const labelNode = el('label', '', label);
+    const id = `setting-${state.settingsFields.length}`;
+    labelNode.htmlFor = id;
+    let input;
+    if (type === 'boolean') {
+      labelNode.className = 'check-label'; input = el('input'); input.type = 'checkbox'; labelNode.prepend(input); wrapper.append(labelNode);
+    } else if (type === 'media') {
+      input = el('div', 'checkbox-grid'); input.id = id; input.setAttribute('role', 'group'); input.setAttribute('aria-label', label);
+      const values = settingDisplay(getPath(settings, path), type);
+      const types = [...MEDIA, ...values.filter(value => !MEDIA.some(([key]) => key === value)).map(value => [value, value])];
+      for (const [key, name] of types) { const node = el('label', 'check-label'); const checkbox = el('input'); checkbox.type = 'checkbox'; checkbox.value = key; checkbox.checked = values.includes(key); node.append(checkbox, el('span', '', name)); input.append(node); }
+      wrapper.append(labelNode, input);
+    } else {
+      input = el(type === 'json' || type === 'ids' ? 'textarea' : type === 'select' ? 'select' : 'input');
+      if (input.tagName === 'INPUT') input.type = type === 'integer' ? 'number' : type === 'password' ? 'password' : 'text';
+      if (type === 'integer') { input.step = '1'; input.min = path === 'api_id' || path.includes('port') ? '1' : '0'; }
+      if (type === 'password') { input.autocomplete = 'new-password'; input.placeholder = configured.includes(path) || getPath(settings, path) ? '已配置 · 留空保持不变' : '未配置 · 可选填新值'; }
+      if (type === 'json') { input.rows = 5; input.className = 'mono'; input.spellcheck = false; }
+      if (type === 'ids') input.rows = 2;
+      if (type === 'select') {
+        const value = settingDisplay(getPath(settings, path), type);
+        input.append(new Option('未配置', ''), ...options.map(option => new Option(option, option)));
+        if (value && !options.includes(value)) input.append(new Option(value, value));
+      }
+      wrapper.append(labelNode, input);
+    }
+    input.id = id;
+    if (type === 'boolean') input.checked = settingDisplay(getPath(settings, path), type);
+    else if (type !== 'media') input.value = settingDisplay(getPath(settings, path), type);
+    const note = [help, state.settings.restartFields.includes(path) ? '此项修改后需重启。' : ''].filter(Boolean).join(' ');
+    if (note || secret) {
+      const text = el('p', 'field-help', secret ? `${note ? `${note} ` : ''}仅填写新值；留空不清空、不发送已隐藏的值。` : note);
+      text.id = `${id}-help`; input.setAttribute('aria-describedby', text.id); wrapper.append(text);
+    }
+    const field = { path, label, type, input };
+    field.initial = fieldValue(field);
+    state.settingsFields.push(field);
+    return wrapper;
+  }
+  function fieldValue(field) {
+    if (field.type === 'boolean') return field.input.checked;
+    if (field.type === 'media') return [...field.input.querySelectorAll('input:checked')].map(node => node.value);
+    return field.input.value;
+  }
+  function updateSettingsDirty() {
+    state.settingsDirty = !!state.settings && ($('settings-json').value !== state.settings.initialJSON || state.settingsFields.some(field => !deepEqual(fieldValue(field), field.initial)));
+    $('settings-nav-dirty').hidden = !state.settingsDirty;
+    setText('settings-dirty-label', state.settingsDirty ? '有未保存的设置' : '没有未保存的修改');
+    document.querySelector('.settings-save-bar').classList.toggle('has-changes', state.settingsDirty);
+  }
+  async function loadSettings() {
+    const alreadyLocked = state.settingsBusy;
+    lockSettings(true);
+    if (!state.settings) loading($('settings-loading'), '正在读取脱敏配置…');
+    try {
+      const body = await api('/settings');
+      if (!isObject(body.settings) || !Array.isArray(body.configured_secrets)) throw new Error('设置 API 缺少 settings / configured_secrets，无法安全处理隐藏值。');
+      const configured = body.configured_secrets.filter(name => typeof name === 'string');
+      const settings = redactSettings(assertSafeKeys(body.settings), configured);
+      const initialJSON = JSON.stringify(settings, null, 2);
+      state.settings = { values: settings, configured, revision: body.revision, restartFields: Array.isArray(body.restart_required_fields) ? body.restart_required_fields : [], initialJSON };
+      state.settingsFields = [];
+      const known = new Set(SETTINGS_SCHEMA.flatMap(([, , definitions]) => definitions.map(([path]) => path)));
+      const dynamicSecrets = [...new Set([...configured, ...discoverSecrets(settings, configured)])].filter(path => !known.has(path) && !path.split('.').some(part => /^\d+$/.test(part)) && !isObject(getPath(settings, path)) && !Array.isArray(getPath(settings, path)));
+      const schema = [...SETTINGS_SCHEMA];
+      if (dynamicSecrets.length) schema.push(['其他敏感配置', '来自服务端已有的脱敏字段。', dynamicSecrets.map(path => [path, path, 'password'])]);
+      $('settings-fields').replaceChildren(...schema.map(([title, description, definitions]) => {
+        const section = el('section', 'panel settings-section'); const heading = el('div', 'panel-heading'); const text = el('div'); text.append(el('h2', '', title), el('p', '', description)); heading.append(text);
+        const grid = el('div', 'form-grid'); grid.append(...definitions.map(definition => settingsField(definition, settings, configured))); section.append(heading, grid); return section;
+      }));
+      $('settings-json').value = initialJSON; $('settings-form').hidden = false; $('settings-loading').replaceChildren(); formError('settings-error', ''); updateSettingsDirty();
+      return body;
+    } catch (error) {
+      const target = $('settings-loading'); target.replaceChildren(el('div', 'resource-error', `设置读取失败：${error.message}`));
+      throw error;
+    } finally { if (!alreadyLocked) lockSettings(false); }
+  }
+  function lockSettings(locked) {
+    state.settingsBusy = locked;
+    $('settings-form').querySelectorAll('input, select, textarea, button').forEach(node => { node.disabled = locked; });
+  }
+  function apiIdInteger(value) {
+    const validType = typeof value === 'number' || typeof value === 'string' && /^[0-9]+$/.test(value);
+    const number = validType ? Number(value) : NaN;
+    if (!Number.isSafeInteger(number) || number < 1) throw new Error('Telegram API ID 必须是大于 0 的安全整数。');
+    return number;
+  }
+  function parseSettingField(field) {
+    const value = fieldValue(field);
+    if (field.path === 'api_id') {
+      if (value === '' || isMasked(value)) return undefined;
+      return apiIdInteger(value);
+    }
+    if (field.type === 'boolean' || field.type === 'media') return value;
+    if (field.type === 'password') return value || undefined;
+    if (field.type === 'integer') {
+      if (value === '') throw new Error(`${field.label} 不能为空；若不修改，请恢复原值。`);
+      const number = Number(value);
+      if (!Number.isSafeInteger(number) || number < 0) throw new Error(`${field.label} 必须是非负整数。`);
+      return number;
+    }
+    if (field.type === 'json') return parseObject(value || '{}', field.label);
+    if (field.type === 'list') return parseList(value);
+    if (field.type === 'ids') return parseList(value).map(id => { const number = Number(id); if (!Number.isSafeInteger(number)) throw new Error(`${field.label} 需要有效整数 ID。`); return number; });
+    return value;
+  }
+  async function saveSettings() {
+    if (state.settingsBusy) throw new Error('配置仍在读取或写入，请稍后再试。');
+    if (!state.settings) throw new Error('设置尚未加载。');
+    const advanced = parseObject($('settings-json').value, '高级配置');
+    const configured = state.settings.configured;
+    const patch = settingsDiff(state.settings.values, advanced, configured);
+    for (const field of state.settingsFields) {
+      if (deepEqual(fieldValue(field), field.initial)) continue;
+      const value = parseSettingField(field);
+      if (value !== undefined) setPath(patch, field.path, value);
+    }
+    if (own(patch, 'api_id')) patch.api_id = apiIdInteger(patch.api_id);
+    if (!Object.keys(patch).length) { toast('没有需要保存的配置变化。'); return; }
+    const body = { ...patch };
+    if (state.settings.revision !== undefined && state.settings.revision !== null) body.revision = state.settings.revision;
+    lockSettings(true);
+    try {
+    const response = await api('/settings', { method: 'PUT', body });
+    // Exact target readback also refreshes the revision and clears secret inputs.
+    let verification;
+    try { verification = await api('/settings'); }
+    catch (error) {
+      if (error.status === 401 && own(patch, 'web_login_secret')) {
+        state.settingsNeedsRecheck = true;
+        state.settingsFields.filter(field => field.type === 'password').forEach(field => { field.input.value = ''; });
+        showAuth('管理凭据已提交，当前会话已失效。请用新密码登录，登录后将重新读取设置以确认结果。');
+        return;
+      }
+      throw error;
+    }
+    if (!isObject(verification.settings)) throw new Error('配置保存后读回失败。未清除本地草稿，请刷新确认。');
+    function verify(expected, actual, prefix = '') {
+      for (const [key, value] of Object.entries(expected)) {
+        const path = prefix ? `${prefix}.${key}` : key;
+        if (isSecretPath(path, configured) || state.settingsFields.some(field => field.type === 'password' && field.path === path)) continue;
+        if (isObject(value)) verify(value, isObject(actual && actual[key]) ? actual[key] : {}, path);
+        else if (!deepEqual(value, actual && actual[key])) throw new Error(`配置 ${path} 的保存值与读回值不同，草稿已保留，请检查。`);
+      }
+    }
+    verify(patch, verification.settings);
+    await loadSettings();
+    const fields = Array.isArray(response.restart_required) ? response.restart_required : [];
+    const restart = fields.length ? `以下设置需手动重启隔离实例后生效：${fields.join('、')}。` : response.restart_required === true ? '部分设置需手动重启隔离实例后生效。' : '配置已保存。运行端未列出额外的重启项；连接类配置通常在下次启动时生效。';
+    $('settings-restart').textContent = restart; $('settings-restart').hidden = false;
+    toast(fields.length || response.restart_required === true ? '设置已保存，部分配置需要重启。' : '设置已保存并重新读取确认。');
+    } finally { lockSettings(false); }
+  }
+
+  function eventRow(event) {
+    const row = el('div', 'log-row'); const level = String(event.level || 'INFO').toUpperCase();
+    row.append(el('time', 'log-time', formatTime(event.time)), badge(level, ['ERROR', 'CRITICAL'].includes(level) ? 'danger' : ['WARNING', 'WARN'].includes(level) ? 'warning' : 'neutral'), el('p', 'log-message', printable(event.message, '（空事件）'))); return row;
+  }
+  function renderEvents() {
+    const target = $('events-list');
+    if (!resourceReady('events', target)) return;
+    const query = $('event-search').value.trim().toLocaleLowerCase(); const level = $('event-level').value;
+    const events = collection('events').filter(event => (!level || (String(event.level).toUpperCase() === 'WARN' ? 'WARNING' : String(event.level).toUpperCase()) === level) && printable(event.message, '').toLocaleLowerCase().includes(query));
+    setText('event-count', `${events.length} / ${collection('events').length} 条`);
+    if (!events.length) empty(target, '暂无匹配的运行日志', '服务端记录的新事件会自动出现在这里。', 'terminal');
+    else target.replaceChildren(...events.map(eventRow));
+  }
+  function hasDirtyDrafts() { return pluginDirty() || state.settingsDirty; }
+  function canCloseDialog(id) {
+    if (id === 'channel-dialog') return state.dialogBaseline[id] === JSON.stringify(channelPayload()) || window.confirm('关闭会丢弃未保存的任务修改，是否继续？');
+    if (id === 'backfill-dialog') return state.dialogBaseline[id] === backfillSnapshot() || window.confirm('关闭会丢弃尚未提交的补采范围，是否继续？');
+    return true;
+  }
+  function initialize() {
+    document.querySelectorAll('[data-icon]').forEach(node => node.append(icon(node.dataset.icon)));
+    $('boot-retry').addEventListener('click', () => void bootstrap());
+    $('auth-form').addEventListener('submit', event => { event.preventDefault(); void run($('auth-submit'), async () => {
+      const password = $('auth-password').value;
+      if (state.setup && password !== $('auth-password-confirm').value) throw new Error('两次输入的密码不一致。');
+      if (state.setup && password.length < 12) throw new Error('初始化管理密码至少需要 12 位。');
+      await api(state.setup ? '/auth/setup' : '/auth/login', { method: 'POST', body: state.setup ? { setup_token: $('setup-token').value, password } : { password } });
+      $('auth-form').reset();
+      await bootstrap();
+    }, 'auth-error'); });
+    $('logout').addEventListener('click', () => void run($('logout'), async () => {
+      if (hasDirtyDrafts() && !window.confirm('当前有未保存的修改。退出后不会保存这些内容，是否继续？')) return;
+      await api('/auth/logout', { method: 'POST' });
+      const result = await api('/status');
+      if (result.authenticated !== false) throw new Error('无法确认会话已退出，请刷新页面。');
+      state.authenticated = false; state.csrf = result.csrf_token || ''; state.setup = result.setup_required === true;
+      // Explicit logout discards drafts and private cached data. Expiry does not.
+      state.plugin = null; state.settings = null; state.settingsFields = []; state.settingsDirty = false; state.settingsNeedsRecheck = false;
+      for (const key of Object.keys(state.data)) state.data[key] = null;
+      state.errors = {};
+      $('plugin-form').reset(); $('preview-form').reset(); $('settings-fields').replaceChildren(); $('settings-json').value = '';
+      $('preview-result').replaceChildren(); $('preview-result').hidden = true; $('settings-restart').hidden = true;
+      $('plugin-editor').hidden = true; $('plugin-empty').hidden = false; $('settings-form').hidden = true;
+      updatePluginDirty(); $('settings-nav-dirty').hidden = true; showAuth(); toast('已退出管理会话。');
+    }));
+    window.addEventListener('hashchange', () => activatePage(routeFromHash()));
+    $('menu-toggle').addEventListener('click', () => $('sidebar').classList.contains('is-open') ? closeMenu() : openMenu());
+    $('sidebar-scrim').addEventListener('click', closeMenu);
+    window.addEventListener('resize', syncMenuAccessibility);
+    syncMenuAccessibility();
+    $('sidebar').addEventListener('keydown', event => {
+      if (event.key !== 'Tab' || !$('sidebar').classList.contains('is-open')) return;
+      const nodes = [...$('sidebar').querySelectorAll('a[href], button:not(:disabled)')];
+      if (event.shiftKey && document.activeElement === nodes[0]) { event.preventDefault(); nodes[nodes.length - 1].focus(); }
+      else if (!event.shiftKey && document.activeElement === nodes[nodes.length - 1]) { event.preventDefault(); nodes[0].focus(); }
+    });
+    document.addEventListener('keydown', event => { if (event.key === 'Escape' && $('sidebar').classList.contains('is-open')) { closeMenu(); $('menu-toggle').focus(); } });
+    $('refresh').addEventListener('click', () => void run($('refresh'), async () => { if (await refreshStatus()) await refreshPage({ explicit: true }); }));
+    document.addEventListener('visibilitychange', () => {
+      stopPoll();
+      if (!document.hidden && state.authenticated) void (async () => { try { if (await refreshStatus()) await refreshPage(); } catch (error) { showGlobalError(error); } finally { schedulePoll(); } })();
+    });
+    window.addEventListener('beforeunload', event => {
+      if (hasDirtyDrafts() || $('channel-dialog').open && state.dialogBaseline['channel-dialog'] !== JSON.stringify(channelPayload()) || $('backfill-dialog').open && state.dialogBaseline['backfill-dialog'] !== backfillSnapshot()) { event.preventDefault(); event.returnValue = ''; }
+    });
+    document.querySelectorAll('[data-close]').forEach(node => node.addEventListener('click', () => { const id = node.dataset.close; if (canCloseDialog(id)) $(id).close(); }));
+    document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('cancel', event => { if (!canCloseDialog(dialog.id)) event.preventDefault(); }));
+    $('channel-search').addEventListener('input', renderChannels);
+    $('channel-plugin').addEventListener('change', syncChannelPlugin);
+    $('channel-form').addEventListener('submit', event => { event.preventDefault(); void run($('channel-submit'), saveChannel, 'channel-error'); });
+    $('backfill-form').addEventListener('submit', event => { event.preventDefault(); void run($('backfill-submit'), saveBackfill, 'backfill-error'); });
+    $('job-status').addEventListener('change', () => { state.jobStatus = $('job-status').value; state.jobOffset = 0; void loadResource('jobs'); });
+    $('download-toggle').addEventListener('click', () => void run($('download-toggle'), async () => {
+      const current = currentDownloadState();
+      if (!['pause', 'continue'].includes(current)) throw new Error('服务端未提供可识别的下载状态。');
+      const next = current === 'pause' ? 'continue' : 'pause';
+      await api('/downloads/state', { method: 'POST', body: { state: next } });
+      await loadResource('downloads', { strict: true }); await refreshStatus();
+      if (currentDownloadState() !== next) throw new Error('下载开关的读回状态不一致，请刷新确认。');
+      toast(next === 'pause' ? '已暂停下载。' : '已允许继续下载。');
+    }));
+    $('archive-search').addEventListener('input', renderArchives);
+    $('plugin-new').addEventListener('click', newPlugin);
+    $('plugin-form').addEventListener('input', () => { updatePluginDirty(); $('plugin-validation').hidden = true; $('preview-result').hidden = true; });
+    $('plugin-form').addEventListener('submit', event => { event.preventDefault(); void run($('plugin-save'), savePlugin, 'plugin-error'); });
+    $('plugin-rename').addEventListener('click', () => void run($('plugin-rename'), renamePlugin, 'plugin-error'));
+    $('plugin-discard').addEventListener('click', () => void run($('plugin-discard'), discardPlugin, 'plugin-error'));
+    $('plugin-validate').addEventListener('click', () => void run($('plugin-validate'), validatePlugin, 'plugin-error'));
+    $('plugin-rollback').addEventListener('click', () => void run($('plugin-rollback'), rollbackPlugin, 'plugin-error'));
+    $('preview-form').addEventListener('submit', event => { event.preventDefault(); void run($('plugin-preview'), previewPlugin, 'preview-error'); });
+    $('preview-form').addEventListener('input', () => { $('preview-result').hidden = true; });
+    $('plugin-code').addEventListener('keydown', event => {
+      if (event.key === 'Tab' && !event.shiftKey) { event.preventDefault(); const input = event.currentTarget; const start = input.selectionStart; const end = input.selectionEnd; input.setRangeText('    ', start, end, 'end'); updatePluginDirty(); }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); $('plugin-form').requestSubmit(); }
+    });
+    $('settings-form').addEventListener('input', updateSettingsDirty);
+    $('settings-form').addEventListener('change', updateSettingsDirty);
+    $('settings-form').addEventListener('submit', event => { event.preventDefault(); void run($('settings-save'), saveSettings, 'settings-error'); });
+    $('settings-reload').addEventListener('click', () => void run($('settings-reload'), async () => { if (!state.settingsDirty || window.confirm('重新读取会丢弃未保存的设置，是否继续？')) await loadSettings(); }, 'settings-error'));
+    $('event-search').addEventListener('input', renderEvents); $('event-level').addEventListener('change', renderEvents);
+    void bootstrap();
+  }
+
+  // Test-only CommonJS entry; the served page neither exports nor seeds data.
+  if (typeof module === 'object' && module.exports) {
+    module.exports = { API, REDACTED, parseObject, parseList, deepEqual, getPath, setPath, isSecretPath, isMasked, redactSettings, settingsDiff, safePosterURL, decodeResponse, validateCollection, optionalInteger, formatBytes, formatSpeed };
+    return;
+  }
+  initialize();
+})();

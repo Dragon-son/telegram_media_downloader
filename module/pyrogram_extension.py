@@ -313,7 +313,8 @@ async def upload_telegram_chat(
             except Exception as e:
                 logger.exception(f"Upload file {file_name} error: {e}")
             finally:
-                if file_name and app.after_upload_telegram_delete:
+                if (file_name and app.after_upload_telegram_delete
+                        and not (getattr(node, "organizer_policy", None) or {}).get("organizer")):
                     os.remove(file_name)
 
             # forward text

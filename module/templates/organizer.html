@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#101215">
+  <title>媒体工作台 · Telegram Media Downloader</title>
+  <link rel="stylesheet" href="/static/organizer/style.css">
+  <script src="/static/organizer/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳转到主要内容</a>
+  <div id="boot" class="boot-screen" role="status">
+    <div class="brand-mark" data-icon="layers"></div>
+    <h1>媒体工作台</h1><p id="boot-message">正在建立安全连接…</p>
+    <button id="boot-retry" class="button" type="button" hidden>重新连接</button>
+    <noscript>需要启用 JavaScript 才能使用管理界面。</noscript>
+  </div>
+
+  <section id="auth" class="auth-screen" hidden aria-labelledby="auth-title">
+    <div class="auth-card">
+      <div class="brand-lockup"><span class="brand-mark" data-icon="layers"></span><span>MEDIA WORKSPACE</span></div>
+      <p class="eyebrow" id="auth-kicker">安全访问</p>
+      <h1 id="auth-title">登录媒体工作台</h1>
+      <p id="auth-description" class="muted">管理下载、监听与作品归档。</p>
+      <form id="auth-form">
+        <div id="setup-token-field" class="field" hidden>
+          <label for="setup-token">本机初始化令牌</label>
+          <input id="setup-token" type="password" autocomplete="off" spellcheck="false" aria-describedby="setup-token-help">
+          <p id="setup-token-help" class="field-help">从隔离实例的本地启动日志或私有令牌文件获取。令牌不会显示在网页中。</p>
+        </div>
+        <div class="field">
+          <label id="password-label" for="auth-password">管理密码</label>
+          <input id="auth-password" type="password" autocomplete="current-password" required>
+        </div>
+        <div id="password-confirm-field" class="field" hidden>
+          <label for="auth-password-confirm">再次输入密码</label>
+          <input id="auth-password-confirm" type="password" autocomplete="new-password">
+        </div>
+        <p id="auth-error" class="form-error" role="alert" hidden></p>
+        <button id="auth-submit" class="button primary full-width" type="submit">登录</button>
+      </form>
+      <div class="security-note"><span data-icon="lock"></span><span>仅使用同源安全会话，不在浏览器保存密码。</span></div>
+    </div>
+  </section>
+
+  <div id="app" class="app-shell" hidden>
+    <button id="sidebar-scrim" class="sidebar-scrim" type="button" aria-label="关闭导航" hidden></button>
+    <aside id="sidebar" class="sidebar" aria-label="主导航">
+      <a class="brand" href="#overview"><span class="brand-mark" data-icon="layers"></span><span>媒体工作台<small>TELEGRAM DOWNLOADER</small></span></a>
+      <p class="nav-caption">工作空间</p>
+      <nav id="navigation">
+        <a href="#overview" data-page="overview"><span data-icon="overview"></span><span>概览</span></a>
+        <a href="#channels" data-page="channels"><span data-icon="radio"></span><span>监听任务</span><span id="nav-channel-count" class="nav-count"></span></a>
+        <a href="#downloads" data-page="downloads"><span data-icon="download"></span><span>下载队列</span></a>
+        <a href="#archives" data-page="archives"><span data-icon="archive"></span><span>归档作品</span></a>
+        <a href="#plugins" data-page="plugins"><span data-icon="code"></span><span>整理插件</span><span id="plugin-nav-dirty" class="dirty-dot" hidden aria-label="有未保存的脚本"></span></a>
+        <a href="#settings" data-page="settings"><span data-icon="settings"></span><span>项目设置</span><span id="settings-nav-dirty" class="dirty-dot" hidden aria-label="有未保存的设置"></span></a>
+        <a href="#events" data-page="events"><span data-icon="terminal"></span><span>日志</span></a>
+      </nav>
+      <div class="sidebar-bottom">
+        <div class="runtime-mini"><span id="runtime-dot" class="status-dot"></span><div><strong id="runtime-label">状态待获取</strong><small id="runtime-mode">正在连接管理服务</small></div></div>
+        <button id="logout" class="button subtle full-width" type="button"><span data-icon="logout"></span>退出登录</button>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div class="breadcrumb"><button id="menu-toggle" class="icon-button mobile-only" type="button" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false"><span data-icon="menu"></span></button><span class="breadcrumb-root">工作空间</span><span class="breadcrumb-slash" aria-hidden="true">/</span><span id="breadcrumb-current">概览</span></div>
+        <div class="topbar-actions"><span id="sync-label" class="sync-label" aria-live="polite">等待同步</span><button id="refresh" class="icon-button" type="button" title="刷新当前页面" aria-label="刷新当前页面"><span data-icon="refresh"></span></button><span class="avatar" aria-label="管理员">管</span></div>
+      </header>
+      <main id="main" tabindex="-1">
+        <div class="page-heading"><div><p class="eyebrow" id="page-kicker">工作空间 / OVERVIEW</p><h1 id="page-title">概览</h1><p id="page-description" class="muted">从消息到作品，查看工作空间的实时状态。</p></div><div id="page-actions" class="actions"></div></div>
+        <div id="global-error" class="notice danger" role="alert" hidden></div>
+        <div id="runtime-notice" class="notice" hidden></div>
+
+        <section id="page-overview" data-view="overview" aria-label="工作空间概览">
+          <div id="overview-stats" class="stats-grid"></div>
+          <div class="overview-grid">
+            <section class="panel"><div class="panel-heading"><div><h2>最近任务</h2><p>实际持久化的下载与整理记录</p></div><a class="text-link" href="#downloads">全部任务 <span aria-hidden="true">→</span></a></div><div id="overview-jobs"></div></section>
+            <section class="panel"><div class="panel-heading"><div><h2>工作空间状态</h2><p>以服务端运行状态为准</p></div><span data-icon="activity" class="muted"></span></div><div id="overview-runtime" class="runtime-details"></div><div class="panel-note">源消息删除不会删除已归档作品。普通下载无需启用整理插件。</div></section>
+          </div>
+          <section class="panel section-gap"><div class="panel-heading"><div><h2>最近动态</h2><p>经过脱敏的运行事件</p></div><a class="text-link" href="#events">查看日志 <span aria-hidden="true">→</span></a></div><div id="overview-events"></div></section>
+        </section>
+
+        <section id="page-channels" data-view="channels" hidden aria-label="监听任务">
+          <div class="toolbar"><div class="search-field"><span data-icon="search"></span><input id="channel-search" type="search" placeholder="搜索名称、群组 ID 或链接" aria-label="搜索监听任务"></div><span id="channel-summary" class="muted"></span></div>
+          <div id="channels-list" class="task-list"></div>
+        </section>
+
+        <section id="page-downloads" data-view="downloads" hidden aria-label="下载与任务队列">
+          <div class="queue-summary"><div><span class="muted">实时下载速度</span><strong id="download-speed">—</strong></div><div><span class="muted">下载开关</span><strong id="download-state-label">—</strong></div><button id="download-toggle" class="button" type="button" disabled><span data-icon="pause"></span><span>获取状态中</span></button></div>
+          <section class="panel"><div class="panel-heading wrap"><div><h2>文件传输</h2><p>按频道与消息聚合；展开查看每个文件。未知进度不推算。</p></div><span id="download-count" class="badge neutral">—</span></div><div id="downloads-list"></div></section>
+          <section class="panel section-gap"><div class="panel-heading wrap"><div><h2>处理队列</h2><p>消息分组后分页；无消息身份的补采保留独立批次。状态筛选匹配任一子任务，展开可逐任务取消或重试。</p></div><label class="inline-label" for="job-status">状态 <select id="job-status"><option value="">全部状态</option><option value="queued">排队中</option><option value="running">运行中</option><option value="downloading">下载中</option><option value="organizing">整理中</option><option value="cancelling">正在取消</option><option value="cancelled">已取消</option><option value="completed">已完成</option><option value="skipped">已跳过</option><option value="failed">失败</option><option value="interrupted">已中断</option></select></label></div><div id="jobs-list"></div><div id="jobs-pagination" class="pagination"></div></section>
+        </section>
+
+        <section id="page-archives" data-view="archives" hidden aria-label="已归档作品">
+          <div class="notice compact">删除仅针对所选的一项作品：只要作品文件夹仍在，就会删除整个文件夹及其中的 Emby 旁车文件；不影响同消息的其他作品、原下载缓存或 Telegram 消息。文件夹不存在或路径不安全的兼容记录仍保留展示。</div>
+          <div class="toolbar"><div class="search-field"><span data-icon="search"></span><input id="archive-search" type="search" placeholder="在当前页搜索标题或作者" aria-label="搜索当前页归档作品"></div><span id="archive-summary" class="muted"></span></div><div id="archives-list" class="archive-grid"></div><div id="archives-pagination" class="pagination"></div>
+        </section>
+
+        <section id="page-plugins" data-view="plugins" hidden aria-label="整理插件管理">
+          <div class="notice compact"><span data-icon="info"></span><span>整理插件可选。选择「不整理」时，作者白名单不限制普通下载；编辑规则不会自动重跑历史消息。</span></div>
+          <div class="plugin-layout"><aside class="panel plugin-library"><div class="panel-heading"><h2>规则库</h2><button id="plugin-new" class="icon-button" type="button" aria-label="新增插件" title="新增插件"><span data-icon="plus"></span></button></div><div id="plugins-list"></div></aside>
+            <section id="plugin-editor-panel" class="panel editor-panel"><div id="plugin-empty" class="empty-state"><span data-icon="code"></span><h3>选择一条整理规则</h3><p>查看脚本、校验规则，或用实际文案预览输出计划。</p></div>
+              <div id="plugin-editor" hidden>
+                <div class="panel-heading wrap"><div><h2 id="plugin-editor-title">脚本编辑器</h2><p id="plugin-version-label">未保存</p></div><span id="plugin-dirty" class="badge warning" hidden>未保存</span></div>
+                <form id="plugin-form" class="editor-form">
+                  <fieldset id="plugin-fields"><div class="form-grid"><div class="field"><label for="plugin-id">稳定 ID</label><input id="plugin-id" required pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}" maxlength="64" spellcheck="false" placeholder="my-rule"><p class="field-help">创建后保持不变，任务通过此 ID 绑定规则。</p></div><div class="field"><label for="plugin-name">显示名称</label><input id="plugin-name" required maxlength="120" placeholder="规则名称"></div><div class="field full-span"><label for="plugin-filename">脚本文件名</label><input id="plugin-filename" required spellcheck="false" placeholder="my_rule.py"><p class="field-help">已有插件的名称和文件名通过「应用重命名」单独保存。</p></div></div><div class="editor-toolbar"><span class="code-language">PYTHON · 规则脚本</span><span class="field-help">Tab 缩进 · Ctrl / ⌘ S 保存</span></div><label class="sr-only" for="plugin-code">Python 插件脚本</label><textarea id="plugin-code" class="code-editor" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" required placeholder="在此粘贴或编写符合插件接口的 Python 规则…"></textarea></fieldset>
+                  <p id="plugin-error" class="form-error" role="alert" hidden></p><div class="editor-actions actions"><button id="plugin-save" class="button primary" type="submit"><span data-icon="save"></span><span>保存脚本</span></button><button id="plugin-rename" class="button" type="button">应用重命名</button><button id="plugin-validate" class="button" type="button"><span data-icon="check"></span>校验脚本</button><button id="plugin-discard" class="button subtle" type="button">放弃修改</button></div>
+                </form>
+                <div id="plugin-validation" class="result-box" role="status" hidden></div>
+                <div class="editor-section"><h3>版本回退</h3><p class="field-help">回退会读取历史脚本并生成新版本，稳定 ID 不变。操作前会确认未保存内容。</p><div class="rollback-row"><label class="sr-only" for="plugin-rollback-version">目标历史版本</label><input id="plugin-rollback-version" type="number" min="1" step="1" placeholder="历史版本号"><button id="plugin-rollback" class="button" type="button"><span data-icon="history"></span>回退版本</button></div><p id="plugin-version-history" class="field-help"></p></div>
+                <div class="editor-section"><div class="section-title"><div><h3>文案预览</h3><p class="field-help">仅运行解析与计划，不下载、不落盘。未保存脚本随请求提交，后端不支持时会明确报错。</p></div><span data-icon="scan" class="muted"></span></div>
+                  <form id="preview-form"><div class="field"><label for="preview-caption">原始 caption 文案</label><textarea id="preview-caption" rows="6" placeholder="粘贴实际消息文案，保留标题、作者行与简介的换行…"></textarea></div><div class="field"><label for="preview-media">实际媒体清单（JSON 数组）</label><textarea id="preview-media" class="mono" rows="3" spellcheck="false" placeholder='[{"id":"实际媒体ID","type":"video","file_name":"文件名.mp4"}]'>[]</textarea><p class="field-help">预览多视频与封面计划时，需要提供实际 video / photo 条目。不会伪造媒体。</p></div><details><summary>来源字段（可选 JSON）</summary><div class="field"><label for="preview-message">chat_id / message_id / media_group_id / source_url 等</label><textarea id="preview-message" class="mono" rows="4" spellcheck="false">{}</textarea></div></details><p id="preview-error" class="form-error" role="alert" hidden></p><button id="plugin-preview" class="button" type="submit"><span data-icon="play"></span>预览解析与输出计划</button></form><div id="preview-result" class="preview-result" aria-live="polite" hidden></div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </section>
+
+        <section id="page-settings" data-view="settings" hidden aria-label="项目设置">
+          <div class="notice compact"><span data-icon="lock"></span><span>秘密值只接受新值，留空即保留。配置保存后，部分参数需手动重启隔离实例才会生效。</span></div>
+          <div id="settings-loading"></div><div id="settings-restart" class="notice warning" role="status" hidden></div>
+          <form id="settings-form" hidden><div id="settings-fields"></div><section class="panel section-gap"><div class="panel-heading"><div><h2>高级配置 JSON</h2><p>完整脱敏配置，保留未知字段；chat 请在监听任务中管理。</p></div><span class="badge neutral">ADVANCED</span></div><div class="panel-body"><label for="settings-json" class="field-label">配置对象</label><textarea id="settings-json" class="code-editor settings-json" spellcheck="false" autocapitalize="off" wrap="off"></textarea><p class="field-help">仅提交发生变化的键；删除键不等于清空服务端配置。敏感项的新值请使用上方密码框。两处同时修改时，以已改动的表单字段为准。</p></div></section><p id="settings-error" class="form-error" role="alert" hidden></p><div class="settings-save-bar"><span id="settings-dirty-label" class="muted">没有未保存的修改</span><div class="actions"><button id="settings-reload" class="button" type="button">重新读取</button><button id="settings-save" class="button primary" type="submit"><span data-icon="save"></span>保存设置</button></div></div></form>
+        </section>
+
+        <section id="page-events" data-view="events" hidden aria-label="运行日志"><div class="toolbar"><div class="search-field"><span data-icon="search"></span><input id="event-search" type="search" placeholder="搜索当前日志" aria-label="搜索日志"></div><label class="inline-label" for="event-level">级别 <select id="event-level"><option value="">全部级别</option><option value="ERROR">错误</option><option value="WARNING">警告</option><option value="INFO">信息</option><option value="DEBUG">调试</option></select></label></div><section class="panel log-panel"><div class="panel-heading"><h2>运行事件</h2><span id="event-count" class="muted"></span></div><div id="events-list"></div></section></section>
+        <footer class="workspace-footer"><span>Telegram Media Downloader</span><span>消息有序，作品归位。</span></footer>
+      </main>
+    </div>
+  </div>
+
+  <dialog id="channel-dialog" aria-labelledby="channel-dialog-title"><form id="channel-form"><div class="dialog-heading"><div><p class="eyebrow">监听任务</p><h2 id="channel-dialog-title">新增任务</h2></div><button class="icon-button" type="button" data-close="channel-dialog" aria-label="关闭任务表单"><span data-icon="close"></span></button></div><div class="dialog-body"><div class="form-grid"><div class="field full-span"><label for="channel-chat">群组 / 频道 ID 或链接</label><input id="channel-chat" required spellcheck="false" placeholder="-100…、@channel 或 https://t.me/…"><p class="field-help">需要当前 Telegram 账号具备访问权限。新建任务不会自动扫描历史。</p></div><div class="field full-span"><label for="channel-title">任务名称</label><input id="channel-title" maxlength="160" placeholder="可选，便于识别来源"></div><div class="field"><label class="check-label"><input id="channel-enabled" type="checkbox" checked> 启用此任务</label></div><div class="field"><label class="check-label"><input id="channel-listen" type="checkbox" checked> 持续监听新消息</label></div><div class="field full-span"><label for="channel-plugin">整理插件</label><select id="channel-plugin"><option value="">不整理 · 普通下载</option></select><p id="channel-plugin-help" class="field-help">不整理时沿用原下载逻辑，不应用作者白名单。</p></div><div class="field full-span"><label for="channel-rating">Emby 评级</label><select id="channel-rating" disabled><option value="">未设置</option><option value="G">G</option><option value="PG">PG</option><option value="PG-13">PG-13</option><option value="R">R</option><option value="NC-17">NC-17</option><option value="TV-Y">TV-Y</option><option value="TV-Y7">TV-Y7</option><option value="TV-G">TV-G</option><option value="TV-PG">TV-PG</option><option value="TV-14">TV-14</option><option value="TV-MA">TV-MA</option></select><p class="field-help">仅整理任务使用；选择后写入 Emby movie.nfo 的 rating 字段。</p></div><div class="field full-span"><label for="channel-authors">caption 作者白名单</label><textarea id="channel-authors" rows="3" placeholder="每行一个作者，也可用逗号分隔"></textarea><p class="field-help">匹配文案作者行中的作者，不是消息发送者，也不是简介中的任意标签。留空接受所有解析出的作者。</p></div><div class="field full-span"><label for="channel-output">输出目录</label><input id="channel-output" spellcheck="false" placeholder="留空使用项目默认路径"></div><div class="field full-span"><label for="channel-filter">原下载过滤表达式 · download_filter</label><textarea id="channel-filter" class="mono" rows="2" spellcheck="false" placeholder="留空不增加过滤条件"></textarea><p class="field-help">沿用原项目过滤语法，保存时由后端校验。</p></div><fieldset class="field full-span media-fieldset"><legend>媒体类型</legend><div id="channel-media" class="checkbox-grid"></div><p class="field-help">全部不选时沿用项目默认媒体类型。</p></fieldset></div><p id="channel-error" class="form-error" role="alert" hidden></p></div><div class="dialog-footer"><button class="button" type="button" data-close="channel-dialog">取消</button><button id="channel-submit" class="button primary" type="submit">保存任务</button></div></form></dialog>
+
+  <dialog id="backfill-dialog" aria-labelledby="backfill-title"><form id="backfill-form"><div class="dialog-heading"><div><p class="eyebrow">历史补采</p><h2 id="backfill-title">指定消息范围</h2></div><button class="icon-button" type="button" data-close="backfill-dialog" aria-label="关闭补采表单"><span data-icon="close"></span></button></div><div class="dialog-body"><p id="backfill-channel" class="muted"></p><div class="notice compact">按当前任务规则创建持久化任务。不会把补采范围之外的消息加入队列。</div><div class="form-grid"><div class="field"><label for="backfill-start">起始消息 ID</label><input id="backfill-start" type="number" min="1" step="1" placeholder="可选"></div><div class="field"><label for="backfill-end">结束消息 ID</label><input id="backfill-end" type="number" min="1" step="1" placeholder="可选"></div><div class="field"><label for="backfill-date-start">起始日期</label><input id="backfill-date-start" type="date"></div><div class="field"><label for="backfill-date-end">结束日期</label><input id="backfill-date-end" type="date"></div><div class="field full-span"><label for="backfill-limit">最多采集消息数</label><input id="backfill-limit" type="number" min="1" max="10000" step="1" required value="1000"><p class="field-help">至少填写一项 ID 或日期边界；还会受到服务端安全上限约束。</p></div></div><p id="backfill-error" class="form-error" role="alert" hidden></p></div><div class="dialog-footer"><button class="button" type="button" data-close="backfill-dialog">取消</button><button id="backfill-submit" class="button primary" type="submit">创建补采任务</button></div></form></dialog>
+
+  <dialog id="detail-dialog" aria-labelledby="detail-title"><div class="dialog-heading"><div><p id="detail-kicker" class="eyebrow">详情</p><h2 id="detail-title">记录详情</h2></div><button class="icon-button" type="button" data-close="detail-dialog" aria-label="关闭详情"><span data-icon="close"></span></button></div><div id="detail-body" class="dialog-body"></div><div class="dialog-footer"><button class="button" type="button" data-close="detail-dialog">关闭</button></div></dialog>
+  <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+</body>
+</html>

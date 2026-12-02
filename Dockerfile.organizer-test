@@ -1,0 +1,5 @@
+# Test-only dependencies; this does not change the running downloader.
+FROM tangyoha/telegram_media_downloader:latest
+RUN pip install --no-cache-dir mock==4.0.3 pytest==7.2.1
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1

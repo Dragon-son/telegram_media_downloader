@@ -1,0 +1,694 @@
+'use strict';
+// Run: node --test tests/frontend/organizer.test.cjs
+// DOM checks require jsdom: NODE_PATH=<scratch jsdom>/node_modules node --test ...
+// API fixtures exist only in this test file, never in the served application.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const root = path.resolve(__dirname, '../..');
+const script = fs.readFileSync(path.join(root, 'module/static/organizer/app.js'), 'utf8');
+const html = fs.readFileSync(path.join(root, 'module/templates/organizer.html'), 'utf8');
+const css = fs.readFileSync(path.join(root, 'module/static/organizer/style.css'), 'utf8');
+const core = require(path.join(root, 'module/static/organizer/app.js'));
+const { JSDOM } = require('jsdom');
+const domTest = (name, fn) => test(name, fn);
+
+test('local assets, seven real routes, tokens and no HTML injection sinks', () => {
+  assert.match(html, /lang="zh-CN"/);
+  assert.match(html, /name="viewport"/);
+  for (const page of ['overview', 'channels', 'downloads', 'archives', 'plugins', 'settings', 'events']) assert.match(html, new RegExp(`data-view="${page}"`));
+  assert.doesNotMatch(html, /(?:src|href)="https?:\/\//);
+  assert.doesNotMatch(css, /@import|https?:\/\//);
+  assert.doesNotMatch(script, /\.innerHTML\s*=|insertAdjacentHTML|document\.write\s*\(/);
+  assert.match(script, /credentials: 'same-origin'/);
+  assert.match(script, /X-CSRF-Token/);
+  assert.match(script, /visibilitychange/);
+  assert.match(css, /var\(--border\)/);
+  assert.doesNotMatch(css, /#333\b/i);
+  assert.match(css, /:focus-visible/);
+  assert.match(css, /prefers-reduced-motion/);
+  assert.match(css, /@media \(max-width: 720px\)/);
+});
+
+test('semantic text colors meet AA and form boundaries have non-text contrast', () => {
+  const colors = Object.fromEntries([...css.matchAll(/(--[\w-]+): (#[0-9a-f]{6});/gi)].map(match => [match[1], match[2]]));
+  const luminance = hex => {
+    const channels = [1, 3, 5].map(start => parseInt(hex.slice(start, start + 2), 16) / 255).map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4);
+    return channels[0] * .2126 + channels[1] * .7152 + channels[2] * .0722;
+  };
+  const contrast = (a, b) => { const values = [luminance(colors[a]), luminance(colors[b])].sort((x, y) => x - y); return (values[1] + .05) / (values[0] + .05); };
+  for (const [foreground, background] of [['--text', '--background'], ['--muted', '--surface'], ['--subtle', '--surface-raised'], ['--accent', '--accent-dim'], ['--warning', '--warning-dim'], ['--danger', '--danger-dim'], ['--success', '--success-dim'], ['--accent-ink', '--accent-solid']]) assert.ok(contrast(foreground, background) >= 4.5, `${foreground} on ${background}`);
+  assert.ok(contrast('--border-strong', '--field') >= 3);
+  assert.ok(contrast('--border-strong', '--surface') >= 3);
+});
+
+test('all literal ID references resolve and template IDs are unique', () => {
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
+  assert.equal(ids.length, new Set(ids).size);
+  const referenced = [...script.matchAll(/\$\('([^']+)'\)/g)].map(match => match[1]);
+  for (const id of new Set(referenced)) assert.ok(ids.includes(id), `missing #${id}`);
+});
+
+test('advanced settings preserve unknown fields and never send hidden secrets', () => {
+  const baseline = core.redactSettings({ save_path: '/old', proxy: { password: '********', hostname: 'old' }, custom: { untouched: 7 }, web_login_secret: '********' }, ['proxy.password', 'web_login_secret']);
+  assert.equal(baseline.proxy.password, core.REDACTED);
+  const edited = JSON.parse(JSON.stringify(baseline));
+  edited.save_path = '/new'; edited.proxy.hostname = 'new'; edited.custom.added = true;
+  assert.deepEqual(core.settingsDiff(baseline, edited, ['proxy.password', 'web_login_secret']), { save_path: '/new', proxy: { hostname: 'new' }, custom: { added: true } });
+  delete edited.custom.untouched;
+  assert.equal(core.settingsDiff(baseline, edited).custom.untouched, undefined);
+  edited.proxy.password = 'not-allowed-in-json';
+  assert.throws(() => core.settingsDiff(baseline, edited), /密码输入框/);
+  assert.throws(() => core.settingsDiff({}, { new_credential: 'unsafe' }), /密码输入框/);
+  assert.throws(() => core.settingsDiff({}, { chat: [] }), /不能在高级/);
+  assert.deepEqual(core.settingsDiff({ secret: core.REDACTED }, { secret: '' }), {});
+  assert.deepEqual(core.settingsDiff({ entries: [{ token: core.REDACTED, name: 'a' }] }, { entries: [{ token: core.REDACTED, name: 'a' }] }), {});
+  assert.throws(() => core.settingsDiff({ custom: { secret: core.REDACTED, visible: 1 } }, { custom: 'replace-parent' }), /含隐藏值/);
+  assert.throws(() => core.settingsDiff({ entries: [{ token: core.REDACTED }] }, { entries: [] }), /含隐藏值/);
+  assert.deepEqual(core.settingsDiff({ custom: { secret: core.REDACTED, visible: 1 } }, { custom: { visible: 2 } }), { custom: { visible: 2 } });
+});
+
+test('JSON object parsing and nested patch construction reject prototype pollution', () => {
+  assert.throws(() => core.parseObject('[]'), /对象/);
+  assert.throws(() => core.parseObject('{"__proto__":{"polluted":1}}'), /不支持/);
+  assert.throws(() => core.parseObject('{"a":{"constructor":{}}}'), /不支持/);
+  const target = {};
+  assert.throws(() => core.setPath(target, '__proto__.polluted', 1), /不支持/);
+  core.setPath(target, 'proxy.password', 'new-value');
+  assert.deepEqual(target, { proxy: { password: 'new-value' } });
+  assert.equal({}.polluted, undefined);
+});
+
+test('only same-origin validated archive poster URLs are allowed', () => {
+  const origin = 'https://fixture.invalid';
+  assert.equal(core.safePosterURL('/api/organizer/archives/abc/0/poster', origin), `${origin}/api/organizer/archives/abc/0/poster`);
+  for (const url of ['javascript:alert(1)', 'https://evil.invalid/api/organizer/archives/abc/0/poster', '/etc/passwd', '/api/organizer/archives/../0/poster', '/api/organizer/archives/a/zero/poster']) assert.equal(core.safePosterURL(url, origin), null);
+});
+
+test('API envelopes/errors/totals are checked rather than fabricated', async () => {
+  assert.deepEqual(await core.decodeResponse(new Response('{"channels":[]}')), { channels: [] });
+  await assert.rejects(() => core.decodeResponse(new Response('<html>login</html>', { status: 200 })), /非 JSON/);
+  await assert.rejects(() => core.decodeResponse(new Response('[]')), /envelope/);
+  await assert.rejects(() => core.decodeResponse(new Response('{"error":"version conflict"}', { status: 409 })), /version conflict/);
+  assert.throws(() => core.validateCollection('jobs', { jobs: [{ id: 'x' }], total: 0 }), /total/);
+  assert.throws(() => core.validateCollection('archives', { archives: [], total: '0' }), /total/);
+  assert.throws(() => core.validateCollection('channels', {}), /数组/);
+  assert.throws(() => core.validateCollection('channels', { channels: [null] }), /无效记录/);
+  assert.throws(() => core.validateCollection('plugins', { plugins: [{}] }), /稳定 ID/);
+});
+
+test('backfill integers, author lists, sizes and speed formatting', () => {
+  assert.deepEqual(core.parseList('作者甲\n作者乙，作者丙, 作者丁'), ['作者甲', '作者乙', '作者丙', '作者丁']);
+  assert.equal(core.optionalInteger('', 'ID'), undefined);
+  assert.equal(core.optionalInteger('13', 'ID'), 13);
+  for (const value of ['0', '-2', '1.5', '9007199254740999']) assert.throws(() => core.optionalInteger(value, 'ID'), /安全整数/);
+  assert.equal(core.formatBytes(1048576), '1.0 MiB');
+  assert.equal(core.formatSpeed(0), '0 B/s');
+  assert.equal(core.formatSpeed('8 MiB/s'), '8 MiB/s');
+});
+
+function merge(target, patch) {
+  for (const [key, value] of Object.entries(patch)) {
+    if (key === 'revision') continue;
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      if (!target[key] || typeof target[key] !== 'object') target[key] = {};
+      merge(target[key], value);
+    } else target[key] = value;
+  }
+}
+function fixture({ authenticated = true, setup = false, hash = '#overview', offline = false } = {}) {
+  const dom = new JSDOM(html, { url: `https://fixture.invalid/${hash}`, runScripts: 'outside-only', pretendToBeVisual: true });
+  const win = dom.window;
+  const calls = [], polls = new Map(), errors = [];
+  let fakeTimer = 100000, hidden = false;
+  const realSetTimeout = win.setTimeout.bind(win), realClearTimeout = win.clearTimeout.bind(win);
+  win.setTimeout = (fn, ms, ...args) => ms === 8000 ? (polls.set(++fakeTimer, fn), fakeTimer) : realSetTimeout(fn, ms, ...args);
+  win.clearTimeout = id => polls.has(id) ? polls.delete(id) : realClearTimeout(id);
+  Object.defineProperty(win.document, 'hidden', { get: () => hidden });
+  win.HTMLElement.prototype.scrollIntoView = function () {};
+  win.HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
+  win.HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
+  win.confirm = () => true;
+  win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  win.addEventListener('error', event => errors.push(event.error || event.message));
+  const plugin = { id: 'emby', name: '测试规则', filename: 'emby.py', code: 'def parse(message, options):\n    return {}\n', version: 1, history: [{ version: 1 }] };
+  const server = {
+    authenticated, setup, csrf: 'fixture-csrf', offline, downloadsState: 'continue',
+    channels: [{ id: 'channel-stable', chat_id: -100123456, title: '<img src=x onerror=alert(1)>来源', enabled: true, listen: true, organizer: '', authors: [], output_dir: '', download_filter: '', media_types: [] }],
+    plugins: [plugin], jobs: [{ id: 'job-stable', title: '<script>bad()</script>任务', status: 'failed', kind: 'message', error: '磁盘不可写', progress: 25, step: 'organizing', updated_at: '2026-01-01T00:00:00Z' }],
+    events: [{ time: '2026-01-01T00:00:00Z', level: 'INFO', message: '<img src=x onerror=alert(1)>事件' }],
+    archives: [{ job_id: 'job-stable', index: 0, title: '<svg onload=alert(1)>标题', author: '<b>作者</b>', plot: '简介\n第二行', directory: '/fixture/library/work', poster_url: 'https://evil.invalid/poster.jpg' }],
+    settings: { api_id: 12345, api_hash: '********', save_path: '/fixture/downloads', max_download_task: 3, proxy: { enabled: true, hostname: 'localhost', password: '********' }, media_types: ['video', 'photo'], custom: { unknown: 5, nested_token: '********' } }, revision: 'rev-1',
+    overrides: new Map(), jobGroups: null, messageGroups: null, downloads: [], cancelResponses: new Map(),
+  };
+  const runtime = () => ({ connected: !server.offline, mode: server.offline ? 'offline' : 'telegram', listening: !server.offline });
+  const settingsBody = () => ({ settings: server.settings, configured_secrets: ['api_hash', 'proxy.password', 'custom.nested_token'], revision: server.revision, restart_required_fields: ['api_hash', 'proxy', 'max_download_task'] });
+  win.fetch = async (url, options = {}) => {
+    const address = new URL(url, win.location.origin), endpoint = address.pathname.replace('/api/organizer', '');
+    const method = options.method || 'GET';
+    const body = options.body ? JSON.parse(options.body) : null;
+    const call = { endpoint, method, body, options, query: Object.fromEntries(address.searchParams) }; calls.push(call);
+    if (server.overrides.has(`${method} ${endpoint}`)) return server.overrides.get(`${method} ${endpoint}`)(call);
+    let data;
+    if (endpoint === '/status') data = { authenticated: server.authenticated, setup_required: server.setup, csrf_token: server.csrf, runtime: runtime(), stats: {}, download_state: server.offline ? 'offline' : server.downloadsState };
+    else if (endpoint === '/auth/login' || endpoint === '/auth/setup') { server.authenticated = true; server.setup = false; data = { authenticated: true }; }
+    else if (endpoint === '/auth/logout') { server.authenticated = false; data = { authenticated: false }; }
+    else if (endpoint === '/channels' && method === 'GET') data = { channels: server.channels };
+    else if (endpoint === '/channels' && method === 'POST') { const channel = { ...body, id: 'new-stable' }; server.channels.push(channel); data = { channel }; }
+    else if (/^\/channels\/[^/]+\/backfill$/.test(endpoint)) { const job = { id: 'backfill-stable', status: 'queued', kind: 'backfill' }; server.jobs.unshift(job); data = { job }; }
+    else if (/^\/channels\/[^/]+$/.test(endpoint)) {
+      const id = endpoint.split('/')[2], channel = server.channels.find(item => item.id === id);
+      if (method === 'DELETE') { server.channels = server.channels.filter(item => item.id !== id); data = { deleted: true }; }
+      else { Object.assign(channel, body); data = { channel }; }
+    }
+    else if (endpoint === '/plugins' && method === 'GET') data = { plugins: server.plugins.map(({ code, ...entry }) => entry) };
+    else if (endpoint === '/plugins' && method === 'POST') { const entry = { ...body, version: 1 }; server.plugins.push(entry); data = { plugin: entry }; }
+    else if (endpoint === '/plugins/validate') data = { valid: true, errors: [] };
+    else if (/^\/plugins\/[^/]+\/preview$/.test(endpoint)) data = { metadata: { title: '<img src=x onerror=1>解析标题', author: '<b>解析作者</b>', plot: '简介\n保留换行' }, items: [{ title: '作品 第一部', author: '作者', video_id: 'actual-video', poster_id: 'actual-photo', directory: '作者/作品 第一部', files: [] }], plugin_id: 'emby', plugin_version: 1 };
+    else if (/^\/plugins\/[^/]+/.test(endpoint)) {
+      const id = endpoint.split('/')[2], entry = server.plugins.find(item => item.id === id);
+      if (endpoint.endsWith('/rename')) { entry.name = body.name; entry.filename = body.filename; entry.version++; }
+      else if (endpoint.endsWith('/rollback')) { entry.code = 'restored saved code'; entry.version++; }
+      else if (method === 'PUT') { entry.code = body.code; entry.version++; }
+      data = { plugin: entry };
+    }
+    else if (endpoint === '/downloads') data = { downloads: server.downloads, ...(server.messageGroups === null ? {} : { message_groups: server.messageGroups }), download_speed: 0, download_state: server.offline ? 'offline' : server.downloadsState };
+    else if (endpoint === '/downloads/state') { server.downloadsState = body.state; data = { state: body.state, applied: true }; }
+    else if (endpoint === '/jobs') {
+      const grouped = address.searchParams.get('group_by') === 'message' && server.jobGroups !== null;
+      const jobs = (grouped ? server.jobGroups : server.jobs).filter(item => !address.searchParams.get('status') || (grouped ? item.jobs.some(child => child.status === address.searchParams.get('status')) : item.status === address.searchParams.get('status')));
+      const offset = Number(address.searchParams.get('offset') || 0), limit = Number(address.searchParams.get('limit') || 100);
+      data = { jobs: jobs.slice(offset, offset + limit), total: jobs.length, offset, limit, ...(grouped ? { group_by: 'message' } : {}) };
+    }
+    else if (/\/jobs\/[^/]+\/retry$/.test(endpoint)) { server.jobs.find(item => item.id === endpoint.split('/')[2]).status = 'queued'; data = { retried: true }; }
+    else if (/\/jobs\/[^/]+\/cancel$/.test(endpoint)) {
+      const id = endpoint.split('/')[2], job = server.jobs.find(item => item.id === id);
+      if (!job) return new Response(JSON.stringify({ error: 'not found' }), { status: 404, headers: { 'Content-Type': 'application/json' } });
+      const response = server.cancelResponses.get(id) || { status: 'cancelling' };
+      if (response.status === 'cancelled') job.status = 'cancelled'; else if (response.status === 'cancelling') job.status = 'cancelling';
+      data = { job: { ...job, ...response, id } };
+    }
+    else if (/^\/jobs\/[^/]+$/.test(endpoint) && method === 'GET') data = { job: server.jobs.find(item => item.id === endpoint.split('/')[2]) };
+    else if (endpoint === '/archives') {
+      const offset = Number(address.searchParams.get('offset') || 0), limit = Number(address.searchParams.get('limit') || 24);
+      data = { archives: server.archives.slice(offset, offset + limit), total: server.archives.length };
+    }
+    else if (/^\/archives\/[^/]+\/\d+$/.test(endpoint) && method === 'DELETE') {
+      const [, , jobId, index] = endpoint.split('/');
+      server.archives = server.archives.filter(item => String(item.job_id) !== jobId || item.index !== Number(index));
+      data = { deleted: true, job_id: jobId, index: Number(index) };
+    }
+    else if (endpoint === '/events') data = { events: server.events };
+    else if (endpoint === '/settings') {
+      if (method === 'PUT') { merge(server.settings, body); server.revision = 'rev-2'; }
+      data = { ...settingsBody(), ...(method === 'PUT' ? { restart_required: ['max_download_task'] } : {}) };
+    }
+    else throw new Error(`unhandled fixture ${method} ${endpoint}`);
+    return new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  win.eval(script);
+  const byId = id => win.document.getElementById(id);
+  const input = (id, value) => { const node = byId(id); node.value = value; node.dispatchEvent(new win.Event('input', { bubbles: true })); };
+  const submit = id => byId(id).dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }));
+  const route = async name => { win.location.hash = name; await waitFor(() => byId(`page-${name}`).hidden === false); await tick(); };
+  const poll = async () => { const entry = [...polls.entries()][0]; assert.ok(entry, 'poll scheduled'); polls.delete(entry[0]); await entry[1](); await tick(); };
+  const visibility = value => { hidden = value; win.document.dispatchEvent(new win.Event('visibilitychange')); };
+  return { dom, win, server, calls, polls, errors, byId, input, submit, route, poll, visibility };
+}
+async function tick() { await new Promise(resolve => setTimeout(resolve, 15)); }
+async function waitFor(predicate) {
+  const until = Date.now() + 3000;
+  while (!predicate()) { if (Date.now() > until) throw new Error('等待 DOM 状态超时'); await tick(); }
+}
+
+domTest('unauthenticated setup uses private token, CSRF and rechecks real status', async () => {
+  const f = fixture({ authenticated: false, setup: true });
+  try {
+    await waitFor(() => !f.byId('auth').hidden);
+    assert.deepEqual(f.calls.map(call => call.endpoint), ['/status']);
+    assert.equal(f.byId('setup-token').type, 'password');
+    assert.equal(f.byId('app').hidden, true);
+    f.input('setup-token', 'private-test-token'); f.input('auth-password', 'test-only-long-password'); f.input('auth-password-confirm', 'test-only-long-password'); f.submit('auth-form');
+    await waitFor(() => !f.byId('app').hidden && f.byId('overview-stats').children.length === 4);
+    const call = f.calls.find(item => item.endpoint === '/auth/setup');
+    assert.deepEqual(call.body, { setup_token: 'private-test-token', password: 'test-only-long-password' });
+    assert.equal(call.options.headers['X-CSRF-Token'], 'fixture-csrf');
+    assert.equal(call.options.credentials, 'same-origin');
+    assert.ok(f.calls.filter(call => call.endpoint === '/status').length >= 2);
+    assert.equal(f.byId('setup-token').value, '');
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('actual list values render as inert text, poster sources are restricted, offline is honest', async () => {
+  const f = fixture({ offline: true });
+  try {
+    await waitFor(() => f.byId('overview-jobs').textContent.includes('磁盘不可写'));
+    assert.match(f.byId('runtime-notice').textContent, /不会连接 Telegram/);
+    assert.equal(f.byId('download-toggle').disabled, true);
+    await f.route('channels'); await waitFor(() => f.byId('channels-list').textContent.includes('来源'));
+    assert.equal(f.byId('channels-list').querySelector('img'), null);
+    assert.match(f.byId('channels-list').textContent, /<img src=x/);
+    await f.route('archives');
+    assert.equal(f.byId('archives-list').querySelector('img'), null);
+    assert.equal(f.byId('archives-list').querySelector('svg[onload]'), null);
+    assert.match(f.byId('archives-list').textContent, /<svg onload/);
+    await f.route('events');
+    assert.equal(f.byId('events-list').querySelector('img'), null);
+    assert.match(f.byId('events-list').textContent, /<img src=x/);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('task create defaults to ordinary downloads, CRUD flags and bounded backfill have API actions', async () => {
+  const f = fixture({ hash: '#channels' });
+  try {
+    await waitFor(() => f.byId('channels-list').querySelector('.task-card'));
+    f.byId('page-actions').querySelector('button').click();
+    await waitFor(() => f.byId('channel-dialog').open);
+    assert.equal(f.byId('channel-plugin').value, '');
+    assert.deepEqual([...f.byId('channel-rating').options].map(option => option.value), ['', 'G', 'PG', 'PG-13', 'R', 'NC-17', 'TV-Y', 'TV-Y7', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA']);
+    assert.equal(f.byId('channel-rating').disabled, true);
+    assert.equal(f.byId('channel-authors').disabled, true);
+    f.input('channel-chat', '-100567890'); f.input('channel-title', '新来源'); f.input('channel-output', '/fixture/out'); f.submit('channel-form');
+    await waitFor(() => !f.byId('channel-dialog').open);
+    const created = f.calls.find(item => item.method === 'POST' && item.endpoint === '/channels');
+    assert.equal(created.body.organizer, '');
+    assert.equal(Object.hasOwn(created.body, 'rating'), false);
+    assert.deepEqual(created.body.authors, []);
+    assert.equal(created.body.download_filter, '');
+    assert.ok(!f.calls.some(item => item.endpoint.endsWith('/backfill')));
+    const firstCard = f.byId('channels-list').querySelector('.task-card');
+    firstCard.querySelector('button').click();
+    await waitFor(() => f.server.channels[0].enabled === false);
+    await waitFor(() => f.byId('channels-list').querySelector('.task-card').textContent.includes('已停用'));
+    f.byId('channels-list').querySelector('.task-card').querySelector('button').click();
+    await waitFor(() => f.server.channels[0].enabled === true); await tick();
+    const backfillButton = [...f.byId('channels-list').querySelectorAll('.task-card button')].find(node => node.textContent.includes('历史补采'));
+    backfillButton.click(); f.input('backfill-start', '20'); f.input('backfill-end', '40'); f.input('backfill-limit', '100'); f.submit('backfill-form');
+    await waitFor(() => !f.byId('backfill-dialog').open);
+    const backfill = f.calls.find(item => item.endpoint.endsWith('/backfill'));
+    assert.deepEqual(backfill.body, { start_id: 20, end_id: 40, limit: 100 });
+    assert.ok(f.calls.some(item => item.endpoint === '/jobs' && item.method === 'GET'));
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('Emby rating is enabled only for organizer tasks and is saved/read back', async () => {
+  const f = fixture({ hash: '#channels' });
+  try {
+    await waitFor(() => f.byId('channels-list').querySelector('.task-card'));
+    f.byId('page-actions').querySelector('button').click();
+    await waitFor(() => f.byId('channel-dialog').open);
+    f.input('channel-chat', '-100567891');
+    f.byId('channel-plugin').value = 'emby';
+    f.byId('channel-plugin').dispatchEvent(new f.win.Event('change', { bubbles: true }));
+    assert.equal(f.byId('channel-rating').disabled, false);
+    f.byId('channel-rating').value = 'TV-PG';
+    f.submit('channel-form');
+    await waitFor(() => !f.byId('channel-dialog').open);
+    const created = f.calls.find(item => item.method === 'POST' && item.endpoint === '/channels');
+    assert.equal(created.body.organizer, 'emby');
+    assert.equal(created.body.rating, 'TV-PG');
+    assert.equal(f.server.channels.at(-1).rating, 'TV-PG');
+    const edit = () => [...f.byId('channels-list').querySelectorAll('.task-card')].at(-1).querySelector('[aria-label="编辑任务"]').click();
+    edit();
+    await waitFor(() => f.byId('channel-dialog').open);
+    assert.equal(f.byId('channel-rating').value, 'TV-PG');
+    assert.equal(f.byId('channel-rating').disabled, false);
+    f.byId('channel-rating').value = 'NC-17';
+    f.submit('channel-form');
+    await waitFor(() => !f.byId('channel-dialog').open);
+    const edited = f.calls.find(item => item.method === 'PUT' && item.endpoint === '/channels/new-stable');
+    assert.equal(edited.body.rating, 'NC-17');
+    assert.ok(f.calls.slice(f.calls.indexOf(edited) + 1).some(item => item.endpoint === '/channels' && item.method === 'GET'));
+    edit();
+    await waitFor(() => f.byId('channel-dialog').open);
+    assert.equal(f.byId('channel-rating').value, 'NC-17');
+    f.byId('channel-rating').value = '';
+    f.submit('channel-form');
+    await waitFor(() => !f.byId('channel-dialog').open);
+    assert.equal(f.server.channels.at(-1).rating, '');
+    edit();
+    await waitFor(() => f.byId('channel-dialog').open);
+    assert.equal(f.byId('channel-rating').value, '');
+    f.byId('channel-rating').value = 'TV-14';
+    f.byId('channel-plugin').value = '';
+    f.byId('channel-plugin').dispatchEvent(new f.win.Event('change', { bubbles: true }));
+    assert.equal(f.byId('channel-rating').disabled, true);
+    assert.equal(f.byId('channel-rating').value, '');
+    f.submit('channel-form');
+    await waitFor(() => !f.byId('channel-dialog').open);
+    const ordinary = f.calls.filter(item => item.method === 'PUT' && item.endpoint === '/channels/new-stable').at(-1);
+    assert.equal(ordinary.body.organizer, '');
+    assert.equal(Object.hasOwn(ordinary.body, 'rating'), false);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('rating readback mismatch keeps the editor open and reports the actual field', async () => {
+  const f = fixture({ hash: '#channels' });
+  f.server.channels[0].organizer = 'emby';
+  f.server.channels[0].rating = 'TV-MA';
+  try {
+    await waitFor(() => f.byId('channels-list').querySelector('.task-card'));
+    f.byId('channels-list').querySelector('[aria-label="编辑任务"]').click();
+    await waitFor(() => f.byId('channel-dialog').open);
+    assert.equal(f.byId('channel-rating').value, 'TV-MA');
+    f.byId('channel-rating').value = 'PG';
+    f.server.overrides.set('GET /channels', () => new Response(JSON.stringify({
+      channels: f.server.channels.map(channel => ({ ...channel, rating: 'G' })),
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    f.submit('channel-form');
+    await waitFor(() => !f.byId('channel-error').hidden);
+    assert.match(f.byId('channel-error').textContent, /rating.*读回值不一致/);
+    assert.equal(f.byId('channel-dialog').open, true);
+    assert.equal(f.byId('channel-rating').value, 'PG');
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('backfill rejects limit-only, reversed ranges and oversized limits without an API write', async () => {
+  const f = fixture({ hash: '#channels' });
+  try {
+    await waitFor(() => f.byId('channels-list').querySelector('.task-card'));
+    [...f.byId('channels-list').querySelectorAll('button')].find(node => node.textContent.includes('历史补采')).click();
+    f.input('backfill-limit', '10'); f.submit('backfill-form'); await tick();
+    assert.match(f.byId('backfill-error').textContent, /至少填写/);
+    f.input('backfill-start', '20'); f.input('backfill-end', '10'); f.submit('backfill-form'); await tick();
+    assert.match(f.byId('backfill-error').textContent, /不能大于/);
+    f.input('backfill-start', ''); f.input('backfill-end', '');
+    f.input('backfill-date-start', '2026-01-02'); f.input('backfill-date-end', '2026-01-01'); f.submit('backfill-form'); await tick();
+    assert.match(f.byId('backfill-error').textContent, /不能晚于/);
+    f.input('backfill-date-end', '2026-01-03'); f.input('backfill-limit', '10001'); f.submit('backfill-form'); await tick();
+    assert.match(f.byId('backfill-error').textContent, /10000/);
+    assert.equal(f.calls.filter(call => call.endpoint.endsWith('/backfill')).length, 0);
+    assert.equal(f.byId('backfill-dialog').open, true);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('backfill date-only boundaries submit full ISO instants and the maximum bounded limit', async () => {
+  const f = fixture({ hash: '#channels' });
+  try {
+    await waitFor(() => f.byId('channels-list').querySelector('.task-card'));
+    [...f.byId('channels-list').querySelectorAll('button')].find(node => node.textContent.includes('历史补采')).click();
+    f.input('backfill-date-start', '2026-01-01'); f.input('backfill-date-end', '2026-01-01'); f.input('backfill-limit', '10000'); f.submit('backfill-form');
+    await waitFor(() => !f.byId('backfill-dialog').open);
+    const call = f.calls.find(call => call.endpoint.endsWith('/backfill'));
+    assert.deepEqual(call.body, { date_start: new f.win.Date('2026-01-01T00:00:00').toISOString(), date_end: new f.win.Date('2026-01-01T23:59:59.999').toISOString(), limit: 10000 });
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('plugin save and rename are separate, keep stable ID and preserve dirty code through polling', async () => {
+  const f = fixture({ hash: '#plugins' });
+  try {
+    await waitFor(() => f.byId('plugin-code').value.includes('def parse'));
+    const draft = `${f.byId('plugin-code').value}\n# unsaved draft`;
+    f.input('plugin-code', draft); f.input('plugin-name', '重命名后的规则'); f.input('plugin-filename', 'renamed.py');
+    assert.equal(f.byId('plugin-dirty').hidden, false);
+    const getCount = () => f.calls.filter(item => item.endpoint === '/plugins/emby' && item.method === 'GET').length;
+    const beforePoll = getCount(); await f.poll();
+    assert.equal(f.byId('plugin-code').value, draft);
+    assert.equal(getCount(), beforePoll);
+    f.byId('plugin-rename').click();
+    await waitFor(() => f.server.plugins[0].name === '重命名后的规则' && f.byId('plugin-rename').disabled === false);
+    assert.equal(f.byId('plugin-id').value, 'emby');
+    assert.equal(f.byId('plugin-code').value, draft);
+    assert.equal(f.byId('plugin-dirty').hidden, false);
+    const rename = f.calls.find(item => item.endpoint === '/plugins/emby/rename');
+    assert.deepEqual(rename.body, { name: '重命名后的规则', filename: 'renamed.py' });
+    assert.ok(!f.calls.some(item => item.method === 'PUT' && item.endpoint === '/plugins/emby'));
+    f.submit('plugin-form');
+    await waitFor(() => f.byId('plugin-dirty').hidden && f.byId('plugin-save').disabled === false);
+    const save = f.calls.find(item => item.method === 'PUT' && item.endpoint === '/plugins/emby');
+    assert.deepEqual(save.body, { code: draft, expected_version: 2 });
+    assert.equal(f.server.plugins[0].id, 'emby');
+    assert.equal(f.server.plugins[0].filename, 'renamed.py');
+    f.input('plugin-code', `${draft}\n# retain`); f.win.confirm = () => false; f.byId('plugin-new').click();
+    assert.equal(f.byId('plugin-id').value, 'emby');
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('preview metadata precedes the output plan and remains text-only; unsaved preview errors are explicit', async () => {
+  const f = fixture({ hash: '#plugins' });
+  try {
+    await waitFor(() => f.byId('plugin-code').value.includes('def parse'));
+    f.input('preview-caption', '实际标题\n社区作者：#实际作者\n真实简介');
+    f.input('preview-media', '[{"id":"actual-video","type":"video"},{"id":"actual-photo","type":"photo"}]'); f.submit('preview-form');
+    await waitFor(() => !f.byId('preview-result').hidden);
+    const text = f.byId('preview-result').textContent;
+    assert.ok(text.indexOf('文案解析结果') < text.indexOf('输出计划'));
+    assert.match(text, /<img src=x/);
+    assert.equal(f.byId('preview-result').querySelector('img'), null);
+    f.input('plugin-code', `${f.byId('plugin-code').value}\n# draft`);
+    f.server.overrides.set('POST /plugins/emby/preview', async () => new Response('{"error":"未保存脚本预览不支持，请先保存"}', { status: 400 }));
+    f.submit('preview-form'); await waitFor(() => !f.byId('preview-error').hidden);
+    assert.match(f.byId('preview-error').textContent, /不支持/);
+    const last = f.calls.filter(call => call.endpoint.endsWith('/preview')).at(-1);
+    assert.match(last.body.code, /# draft/);
+    assert.equal(f.byId('plugin-dirty').hidden, false);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('settings send a revision-guarded patch, preserve nested redactions and retain drafts on poll', async () => {
+  const f = fixture({ hash: '#settings' });
+  try {
+    await waitFor(() => !f.byId('settings-form').hidden);
+    const fieldFor = text => [...f.win.document.querySelectorAll('#settings-fields .field')].find(node => node.querySelector('label')?.textContent === text).querySelector('input,textarea,select');
+    assert.equal(fieldFor('Telegram API Hash').type, 'password'); assert.equal(fieldFor('Telegram API Hash').value, '');
+    assert.equal(fieldFor('代理密码').value, '');
+    assert.equal(fieldFor('custom.nested_token').type, 'password');
+    const advanced = JSON.parse(f.byId('settings-json').value); advanced.custom.unknown = 9;
+    f.input('settings-json', JSON.stringify(advanced, null, 2));
+    const parallel = fieldFor('最大并行下载任务'); parallel.value = '6'; parallel.dispatchEvent(new f.win.Event('input', { bubbles: true }));
+    const before = f.byId('settings-json').value; await f.poll();
+    assert.equal(f.byId('settings-json').value, before);
+    f.submit('settings-form');
+    await waitFor(() => f.byId('settings-dirty-label').textContent === '没有未保存的修改' && !f.byId('settings-save').disabled);
+    const save = f.calls.find(call => call.endpoint === '/settings' && call.method === 'PUT');
+    assert.deepEqual(save.body, { custom: { unknown: 9 }, max_download_task: 6, revision: 'rev-1' });
+    assert.equal(f.server.settings.proxy.password, '********');
+    assert.equal(f.server.settings.custom.nested_token, '********');
+    assert.match(f.byId('settings-restart').textContent, /重启/);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('api_id is a numeric setting, submits an integer and never serializes secret masks', async () => {
+  const f = fixture({ hash: '#settings' });
+  try {
+    await waitFor(() => !f.byId('settings-form').hidden);
+    const field = [...f.win.document.querySelectorAll('#settings-fields .field')].find(node => node.querySelector('label')?.textContent === 'Telegram API ID').querySelector('input');
+    assert.equal(field.type, 'number'); assert.equal(field.step, '1'); assert.equal(field.min, '1');
+    assert.equal(field.value, '12345');
+    field.value = '67890'; field.dispatchEvent(new f.win.Event('input', { bubbles: true }));
+    f.submit('settings-form');
+    await waitFor(() => f.calls.some(call => call.endpoint === '/settings' && call.method === 'PUT') && !f.byId('settings-save').disabled);
+    const call = f.calls.find(call => call.endpoint === '/settings' && call.method === 'PUT');
+    assert.deepEqual(call.body, { api_id: 67890, revision: 'rev-1' });
+    assert.equal(typeof f.server.settings.api_id, 'number');
+    assert.equal(f.byId('settings-error').hidden, true);
+    for (const password of f.byId('settings-fields').querySelectorAll('input[type="password"]')) assert.equal(password.value, '');
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('blank, absent and masked api_id preserve existing values during unrelated settings edits', async () => {
+  for (const value of [12345, undefined, '********']) {
+    const f = fixture({ hash: '#settings' });
+    try {
+      if (value === undefined) delete f.server.settings.api_id; else f.server.settings.api_id = value;
+      await waitFor(() => !f.byId('settings-form').hidden);
+      const fieldFor = text => [...f.win.document.querySelectorAll('#settings-fields .field')].find(node => node.querySelector('label')?.textContent === text).querySelector('input');
+      const apiId = fieldFor('Telegram API ID');
+      assert.equal(apiId.type, value === '********' ? 'password' : 'number');
+      if (value === '********') assert.equal(apiId.value, '');
+      apiId.value = ''; apiId.dispatchEvent(new f.win.Event('input', { bubbles: true }));
+      const parallel = fieldFor('最大并行下载任务'); parallel.value = '5'; parallel.dispatchEvent(new f.win.Event('input', { bubbles: true }));
+      f.submit('settings-form'); await tick();
+      assert.equal(f.byId('settings-error').hidden, true);
+      const call = f.calls.find(call => call.endpoint === '/settings' && call.method === 'PUT');
+      assert.ok(call, 'unrelated setting should still save');
+      assert.deepEqual(call.body, { max_download_task: 5, revision: 'rev-1' });
+      assert.equal(f.server.settings.api_id, value);
+      assert.deepEqual(f.errors, []);
+    } finally { f.dom.window.close(); }
+  }
+});
+
+domTest('invalid api_id values are rejected before settings API writes', async () => {
+  const f = fixture({ hash: '#settings' });
+  try {
+    await waitFor(() => !f.byId('settings-form').hidden);
+    const field = [...f.win.document.querySelectorAll('#settings-fields .field')].find(node => node.querySelector('label')?.textContent === 'Telegram API ID').querySelector('input');
+    for (const value of ['0', '-1', '1.5', '9007199254740993']) {
+      field.value = value; field.dispatchEvent(new f.win.Event('input', { bubbles: true }));
+      f.submit('settings-form'); await tick();
+      assert.equal(f.calls.filter(call => call.endpoint === '/settings' && call.method === 'PUT').length, 0);
+      assert.match(f.byId('settings-error').textContent, /安全整数/);
+    }
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('advanced api_id patches normalize decimal strings and reject invalid JSON types before writes', async () => {
+  for (const value of [true, 1.5, '1.5', '1e3', null, '67890']) {
+    const f = fixture({ hash: '#settings' });
+    try {
+      await waitFor(() => !f.byId('settings-form').hidden);
+      const advanced = JSON.parse(f.byId('settings-json').value); advanced.api_id = value;
+      f.input('settings-json', JSON.stringify(advanced)); f.submit('settings-form'); await tick();
+      const writes = f.calls.filter(call => call.endpoint === '/settings' && call.method === 'PUT');
+      if (value === '67890') {
+        assert.equal(writes.length, 1);
+        assert.deepEqual(writes[0].body, { api_id: 67890, revision: 'rev-1' });
+        assert.equal(f.byId('settings-error').hidden, true);
+      } else {
+        assert.equal(writes.length, 0);
+        assert.match(f.byId('settings-error').textContent, /安全整数/);
+      }
+      assert.deepEqual(f.errors, []);
+    } finally { f.dom.window.close(); }
+  }
+});
+
+domTest('polling pauses when hidden and resumes only on visibility; API failures stay visible', async () => {
+  const f = fixture();
+  try {
+    await waitFor(() => f.polls.size > 0);
+    f.visibility(true); assert.equal(f.polls.size, 0);
+    const before = f.calls.length; await tick(); assert.equal(f.calls.length, before);
+    f.visibility(false); await waitFor(() => f.polls.size > 0); assert.ok(f.calls.length > before);
+    f.server.overrides.set('GET /channels', async () => new Response('{"error":"无法读取来源"}', { status: 503 }));
+    await f.route('channels'); await waitFor(() => f.byId('channels-list').textContent.includes('读取失败'));
+    assert.match(f.byId('channels-list').textContent, /无法读取来源/);
+    assert.equal(f.byId('channels-list').querySelector('.task-card'), null);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('plugin create, validation and rollback use real action endpoints with unchanged stable IDs', async () => {
+  const f = fixture({ hash: '#plugins' });
+  try {
+    await waitFor(() => f.byId('plugin-code').value.includes('def parse'));
+    f.byId('plugin-new').click();
+    f.input('plugin-id', 'custom.rule'); f.input('plugin-name', '新规则'); f.input('plugin-filename', 'custom_rule.py');
+    f.input('plugin-code', 'def parse(message, options):\n    return {}\n');
+    f.byId('plugin-validate').click(); await waitFor(() => !f.byId('plugin-validation').hidden);
+    assert.match(f.byId('plugin-validation').textContent, /通过/);
+    f.submit('plugin-form');
+    await waitFor(() => f.byId('plugin-id').readOnly && !f.byId('plugin-save').disabled);
+    assert.equal(f.server.plugins.at(-1).id, 'custom.rule');
+    assert.equal(f.byId('plugin-id').value, 'custom.rule');
+    f.input('plugin-rollback-version', '1'); f.byId('plugin-rollback').click();
+    await waitFor(() => f.byId('plugin-code').value === 'restored saved code');
+    assert.equal(f.byId('plugin-id').value, 'custom.rule');
+    assert.equal(f.byId('plugin-dirty').hidden, true);
+    assert.ok(f.calls.some(call => call.endpoint === '/plugins/custom.rule/rollback' && call.body.version === 1));
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('queue retry and download pause read back their exact targets', async () => {
+  const f = fixture({ hash: '#downloads' });
+  try {
+    await waitFor(() => f.byId('jobs-list').textContent.includes('磁盘不可写'));
+    assert.equal(f.byId('jobs-list').querySelector('progress').value, 25);
+    [...f.byId('jobs-list').querySelectorAll('button')].find(node => node.textContent.includes('重试')).click();
+    await waitFor(() => f.byId('jobs-list').textContent.includes('排队中'));
+    assert.ok(f.calls.some(call => call.endpoint === '/jobs/job-stable' && call.method === 'GET'));
+    f.byId('download-toggle').click();
+    await waitFor(() => f.byId('download-state-label').textContent === '已暂停' && !f.byId('download-toggle').disabled);
+    assert.deepEqual(f.calls.find(call => call.endpoint === '/downloads/state').body, { state: 'pause' });
+    assert.ok(f.calls.filter(call => call.endpoint === '/downloads' && call.method === 'GET').length >= 2);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('task editing binds caption authors and plugin IDs while preserving the task ID', async () => {
+  const f = fixture({ hash: '#channels' });
+  try {
+    await waitFor(() => f.byId('channels-list').querySelector('[aria-label="编辑任务"]'));
+    f.byId('channels-list').querySelector('[aria-label="编辑任务"]').click();
+    await waitFor(() => f.byId('channel-dialog').open);
+    f.byId('channel-plugin').value = 'emby'; f.byId('channel-plugin').dispatchEvent(new f.win.Event('change', { bubbles: true }));
+    assert.equal(f.byId('channel-authors').disabled, false);
+    f.input('channel-authors', 'caption作者甲\ncaption作者乙'); f.input('channel-filter', 'file_size > 1MB');
+    f.byId('channel-media').querySelector('input[value="video"]').checked = true;
+    f.submit('channel-form'); await waitFor(() => !f.byId('channel-dialog').open);
+    const write = f.calls.find(call => call.endpoint === '/channels/channel-stable' && call.method === 'PUT');
+    assert.equal(write.body.organizer, 'emby'); assert.deepEqual(write.body.authors, ['caption作者甲', 'caption作者乙']);
+    assert.deepEqual(write.body.media_types, ['video']); assert.equal(write.body.download_filter, 'file_size > 1MB');
+    assert.equal(f.server.channels[0].id, 'channel-stable');
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('password fields submit only explicit new values and remain locked until readback completes', async () => {
+  const f = fixture({ hash: '#settings' });
+  try {
+    await waitFor(() => !f.byId('settings-form').hidden);
+    const wrapper = [...f.win.document.querySelectorAll('#settings-fields .field')].find(node => node.querySelector('label')?.textContent === '代理密码');
+    const password = wrapper.querySelector('input'); password.value = 'fixture-new-password'; password.dispatchEvent(new f.win.Event('input', { bubbles: true }));
+    let release;
+    f.server.overrides.set('PUT /settings', async () => {
+      await new Promise(resolve => { release = resolve; });
+      f.server.settings.proxy.password = '********'; f.server.revision = 'rev-2';
+      return new Response(JSON.stringify({ settings: f.server.settings, revision: 'rev-2', restart_required: ['proxy'] }));
+    });
+    f.submit('settings-form'); await waitFor(() => !!release);
+    assert.equal(password.disabled, true); assert.equal(f.byId('settings-json').disabled, true);
+    release(); await waitFor(() => !f.byId('settings-save').disabled);
+    const save = f.calls.find(call => call.endpoint === '/settings' && call.method === 'PUT');
+    assert.deepEqual(save.body, { proxy: { password: 'fixture-new-password' }, revision: 'rev-1' });
+    assert.equal(f.byId('settings-fields').querySelector('input[type="password"]').value, '');
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('changing the admin password explains session invalidation and rereads after login', async () => {
+  const f = fixture({ hash: '#settings' });
+  try {
+    await waitFor(() => !f.byId('settings-form').hidden);
+    const password = [...f.win.document.querySelectorAll('#settings-fields .field')].find(node => node.querySelector('label')?.textContent === '网页管理密码').querySelector('input');
+    password.value = 'fixture-new-admin-password'; password.dispatchEvent(new f.win.Event('input', { bubbles: true }));
+    f.server.overrides.set('PUT /settings', async () => {
+      f.server.authenticated = false;
+      f.server.settings.web_login_secret = '********'; f.server.revision = 'rev-2';
+      return new Response(JSON.stringify({ settings: f.server.settings, restart_required: ['web_login_secret'] }));
+    });
+    f.server.overrides.set('GET /settings', async () => f.server.authenticated ? new Response(JSON.stringify({ settings: f.server.settings, configured_secrets: ['api_hash', 'proxy.password', 'web_login_secret'], revision: f.server.revision, restart_required_fields: ['proxy'] })) : new Response('{"error":"请先登录"}', { status: 401 }));
+    f.submit('settings-form'); await waitFor(() => !f.byId('auth').hidden);
+    assert.match(f.byId('auth-error').textContent, /新密码登录/);
+    assert.equal(password.value, '');
+    f.input('auth-password', 'fixture-new-admin-password'); f.submit('auth-form');
+    await waitFor(() => !f.byId('app').hidden && f.byId('settings-dirty-label').textContent === '没有未保存的修改');
+    assert.ok(f.calls.filter(call => call.endpoint === '/settings' && call.method === 'GET').length >= 3);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('mobile navigation is keyboard-contained and removes offscreen links from focus', async () => {
+  const f = fixture();
+  try {
+    await waitFor(() => !f.byId('app').hidden);
+    f.win.matchMedia = () => ({ matches: true }); f.win.dispatchEvent(new f.win.Event('resize'));
+    assert.equal(f.byId('sidebar').inert, true);
+    f.byId('menu-toggle').click();
+    assert.equal(f.byId('sidebar').inert, false);
+    assert.equal(f.win.document.querySelector('.workspace').inert, true);
+    assert.equal(f.byId('menu-toggle').getAttribute('aria-expanded'), 'true');
+    f.win.document.dispatchEvent(new f.win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assert.equal(f.byId('sidebar').inert, true);
+    assert.equal(f.win.document.querySelector('.workspace').inert, false);
+    assert.equal(f.win.document.activeElement, f.byId('menu-toggle'));
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+require('./archive-queues.cjs')({ domTest, assert, fixture, tick, waitFor });
+require('./job-cancel.cjs')({ domTest, assert, fixture, tick, waitFor });

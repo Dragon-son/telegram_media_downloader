@@ -13,7 +13,7 @@ from rich.logging import RichHandler
 
 from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.bot import start_download_bot, stop_download_bot
-from module.download_stat import update_download_status
+from module.download_stat import finish_download_status, update_download_status
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import _t
 from module.pyrogram_extension import (
@@ -28,6 +28,8 @@ from module.pyrogram_extension import (
     upload_telegram_chat,
 )
 from module.web import init_web
+from organizer_control.runtime import TelegramRuntime
+from organizer_control.errors import NotFoundError
 from utils.format import truncate_filename, validate_title
 from utils.log import LogFilter
 from utils.meta import print_meta
@@ -47,6 +49,127 @@ app = Application(CONFIG_NAME, DATA_FILE_NAME, APPLICATION_NAME)
 
 queue: asyncio.Queue = asyncio.Queue()
 RETRY_TIME_OUT = 3
+_organizer_runtime: Optional[TelegramRuntime] = None
+
+
+def _organizer_runtime_enabled() -> bool:
+    """Live Telegram integration is opt-in; unset means legacy-only startup."""
+    return os.environ.get("TDL_ORGANIZER_RUNTIME", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _build_organizer_runtime(client: pyrogram.Client) -> Optional[TelegramRuntime]:
+    """Build an isolated organizer state store only after explicit opt-in."""
+    if not _organizer_runtime_enabled():
+        return None
+    from organizer import OrganizerEngine
+    from organizer_control.config import ConfigStore
+    from organizer_control.jobs import JobStore
+    from organizer_control.service import ManagementService
+
+    config_path = os.path.abspath(app.config_file)
+    state_dir = os.path.abspath(os.environ.get(
+        "TDL_ORGANIZER_STATE_DIR", os.path.join(os.path.dirname(config_path), "organizer-state")
+    ))
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    config_store = ConfigStore(config_path, state_dir=state_dir)
+    job_store = JobStore(os.path.join(state_dir, "jobs.sqlite3"), secrets_provider=config_store.secret_values)
+    service = ManagementService(config_store, OrganizerEngine(state_dir), job_store, state_dir=state_dir)
+    try:
+        interval = max(1, min(3600, int(os.environ.get("TDL_ORGANIZER_POLL_SECONDS", "30"))))
+    except ValueError:
+        interval = 30
+    runtime = TelegramRuntime(service, client, legacy_app=app,
+                              legacy_download=_organizer_legacy_download,
+                              legacy_process=_organizer_legacy_process, poll_interval=interval)
+    service.runtime = runtime
+    if getattr(app, "organizer_config_store", None) is None:
+        # Startup-only migration, before web access: never rebind an old task
+        # to a future generation that happens to reuse its chat_id.
+        identities = {str(channel["chat_id"]): channel["id"] for channel in config_store.channels()}
+        for chat_id, task in getattr(app, "chat_download_config", {}).items():
+            if not getattr(task, "organizer_channel_id", None):
+                task.organizer_channel_id = identities.get(str(chat_id))
+    app.organizer_config_store = config_store
+    return runtime
+
+
+async def _organizer_legacy_download(client, message, node):
+    """Reuse transfers/progress/uploads; plugin media stage outside legacy folders."""
+    node.organizer_managed = True
+    policy = getattr(node, "organizer_policy", {})
+    node.organizer_media_types = policy.get("media_types") or app.media_types
+    status, file_path = await download_task(client, message, node)
+    if not file_path and getattr(status, "name", status) in ("SkipDownload", "skip"):
+        for media_type in node.organizer_media_types:
+            media = getattr(message, media_type, None)
+            if media is None:
+                continue
+            final_path, _temp_path, file_format = await _get_media_meta(
+                node.chat_id, message, media, media_type, node=node
+            )
+            if (_can_download(media_type, app.file_formats, file_format)
+                    and os.path.isfile(final_path)):
+                file_path = final_path
+            break
+    return {"status": getattr(status, "name", status), "path": file_path}
+
+
+async def _organizer_legacy_process(client, group, channel):
+    """Ordinary runtime jobs use the real legacy filter and upload helpers.
+
+    Do not route back through add_download_task: that would recurse into the
+    organizer queue and lose durable completion/failure ownership.
+    """
+    from types import SimpleNamespace
+    node = TaskNode(chat_id=channel["chat_id"])
+    node.organizer_managed = True
+    node.organizer_media_types = channel.get("media_types") or app.media_types
+    caption_message = next((item for item in group if getattr(item, "caption", None)), None)
+    caption = validate_title(caption_message.caption) if caption_message else ""
+    if caption_message:
+        app.set_caption_name(node.chat_id, caption_message.media_group_id, caption)
+        app.set_caption_entities(node.chat_id, caption_message.media_group_id,
+                                 getattr(caption_message, "caption_entities", None))
+    accepted = 0
+    for message in group:
+        current = _organizer_channel(channel.get("id", channel["chat_id"])) if _organizer_runtime else channel
+        if current is None or not current.get("enabled", True) or current.get("organizer"):
+            raise RuntimeError("ordinary download channel policy changed")
+        node.organizer_media_types = current.get("media_types") or app.media_types
+        metadata = MetaData()
+        set_meta_data(metadata, message, caption)
+        if not app.exec_filter(SimpleNamespace(download_filter=current.get("download_filter")), metadata):
+            node.download_status[message.id] = DownloadStatus.SkipDownload
+            if message.media_group_id:
+                await upload_telegram_chat(client, node.upload_user, app, node, message, DownloadStatus.SkipDownload)
+            continue
+        node.total_task += 1
+        status, _path = await download_task(client, message, node)
+        if status not in (DownloadStatus.SuccessDownload, DownloadStatus.SkipDownload):
+            raise RuntimeError("legacy media download failed")
+        accepted += 1
+    return {"accepted": accepted > 0, "processed": len(group), "downloaded": accepted}
+
+
+def _organizer_plugin_for(chat_id) -> str:
+    current = _organizer_channel(chat_id)
+    if current is not None:
+        return str(current.get("organizer") or "")
+    value = app.chat_download_config.get(chat_id)
+    if value is None:
+        value = next((config for key, config in app.chat_download_config.items()
+                      if str(key) == str(chat_id)), None)
+    return str(getattr(value, "organizer_plugin", "") or "") if value else ""
+
+
+def _organizer_channel(channel_id) -> Optional[dict]:
+    if _organizer_runtime is None:
+        return None
+    try:
+        return _organizer_runtime._find_channel(channel_id)
+    except (LookupError, NotFoundError):
+        return None
+
 
 logging.getLogger("pyrogram.session.session").addFilter(LogFilter())
 logging.getLogger("pyrogram.client").addFilter(LogFilter())
@@ -167,6 +290,7 @@ async def _get_media_meta(
     message: pyrogram.types.Message,
     media_obj: Union[Audio, Document, Photo, Video, VideoNote, Voice],
     _type: str,
+    node: Optional[TaskNode] = None,
 ) -> Tuple[str, str, Optional[str]]:
     """Extract file name and file id from media object.
 
@@ -187,6 +311,33 @@ async def _get_media_meta(
         file_format: Optional[str] = media_obj.mime_type.split("/")[-1]  # type: ignore
     else:
         file_format = None
+
+    if (getattr(node, "organizer_policy", None) or {}).get("organizer"):
+        # The plugin owns the published author/title layout. Keep reusable raw
+        # media outside visible channel folders, on the same download volume so
+        # publication can hardlink without creating a second media copy. Use
+        # numeric source/message identity, independent of mutable chat titles.
+        cache_root = os.path.join(app.save_path, ".organizer-cache")
+        cache_dir = os.path.join(cache_root, validate_title(str(chat_id)))
+        partial_dir = os.path.join(cache_dir, ".partial")
+        for directory in (cache_root, cache_dir, partial_dir):
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        original_name = getattr(media_obj, "file_name", None) or ""
+        extension = os.path.splitext(os.path.basename(original_name))[1]
+        if not extension:
+            extension = get_extension(media_obj.file_id, getattr(media_obj, "mime_type", ""))
+        cache_name = validate_title(f"{message.id}{extension}")
+        caption = getattr(message, "caption", None)
+        if caption:
+            # Upload/forward helpers still consume the legacy album caption
+            # cache even though plugin media no longer use caption filenames.
+            app.set_caption_name(chat_id, message.media_group_id, validate_title(caption))
+            app.set_caption_entities(chat_id, message.media_group_id,
+                                     getattr(message, "caption_entities", None))
+        if _type in ["voice", "video_note"]:
+            file_format = media_obj.mime_type.split("/")[-1]
+        return (truncate_filename(os.path.join(cache_dir, cache_name)),
+                truncate_filename(os.path.join(partial_dir, cache_name)), file_format)
 
     file_name = None
     temp_file_name = None
@@ -262,6 +413,14 @@ async def add_download_task(
     """Add Download task"""
     if message.empty:
         return False
+    current = _organizer_channel(node.chat_id)
+    if current is not None and not current.get("enabled", True):
+        return False
+    if _organizer_plugin_for(node.chat_id):
+        if _organizer_runtime is None:
+            logger.warning("Organizer channel message ignored: explicit runtime opt-in is disabled")
+            return False
+        return bool(await _organizer_runtime.submit_message(node.chat_id, message))
     node.download_status[message.id] = DownloadStatus.Downloading
     await queue.put((message, node))
     node.total_task += 1
@@ -300,14 +459,22 @@ async def download_task(
 ):
     """Download and Forward media"""
 
-    download_status, file_name = await download_media(
-        client, message, app.media_types, app.file_formats, node
-    )
+    try:
+        download_status, file_name = await download_media(
+            client, message, getattr(node, "organizer_media_types", None) or app.media_types, app.file_formats, node
+        )
+    except asyncio.CancelledError:
+        if getattr(node, "organizer_managed", False):
+            # The legacy decorator otherwise leaves this transfer permanently
+            # Downloading and rejects an interrupted runtime job's next retry.
+            from module.pyrogram_extension import _download_cache
+            _download_cache[(node.chat_id, message.id)] = DownloadStatus.FailedDownload
+        raise
 
     if app.enable_download_txt and message.text and not message.media:
         download_status, file_name = await save_msg_to_file(app, node.chat_id, message)
 
-    if not node.bot:
+    if not node.bot and not getattr(node, "organizer_managed", False):
         app.set_download_id(node, message.id, download_status)
 
     node.download_status[message.id] = download_status
@@ -326,15 +493,22 @@ async def download_task(
 
     # rclone upload
     if (
-        not node.upload_telegram_chat_id
+        file_name
+        and not node.upload_telegram_chat_id
         and download_status is DownloadStatus.SuccessDownload
     ):
         ui_file_name = file_name
         if app.hide_file_name:
             ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
-        if await app.upload_file(
-            file_name, update_cloud_upload_stat, (node, message.id, ui_file_name)
-        ):
+        if (getattr(node, "organizer_policy", None) or {}).get("organizer"):
+            uploaded = await app.upload_file(
+                file_name, update_cloud_upload_stat, (node, message.id, ui_file_name), retain_source=True
+            )
+        else:
+            uploaded = await app.upload_file(
+                file_name, update_cloud_upload_stat, (node, message.id, ui_file_name)
+            )
+        if uploaded:
             node.upload_success_count += 1
 
     await report_bot_download_status(
@@ -343,6 +517,7 @@ async def download_task(
         download_status,
         file_size,
     )
+    return download_status, file_name
 
 
 # pylint: disable = R0915,R0914
@@ -402,7 +577,7 @@ async def download_media(
             if _media is None:
                 continue
             file_name, temp_file_name, file_format = await _get_media_meta(
-                node.chat_id, message, _media, _type
+                node.chat_id, message, _media, _type, node=node
             )
             media_size = getattr(_media, "file_size", 0)
 
@@ -455,6 +630,7 @@ async def download_media(
                 _check_download_finish(media_size, temp_download_path, ui_file_name)
                 await asyncio.sleep(0.5)
                 _move_to_download_path(temp_download_path, file_name)
+                finish_download_status(node.chat_id, message_id, media_size)
                 # TODO: if not exist file size or media
                 return DownloadStatus.SuccessDownload, file_name
         except pyrogram.errors.exceptions.bad_request_400.BadRequest:
@@ -544,6 +720,47 @@ async def download_chat_task(
     node: TaskNode,
 ):
     """Download all task"""
+    if (getattr(chat_download_config, "startup_history_policy", "legacy_resume") == "explicit_only"
+            and not (node.start_offset_id or node.end_offset_id)):
+        # A management-created task never authorizes startup history, including
+        # retries/limit-only scans, regardless of listener/plugin/runtime flags.
+        chat_download_config.need_check = True
+        node.is_running = True
+        return
+    current = _organizer_channel(node.chat_id)
+    if not getattr(chat_download_config, "enabled", True) or (current is not None and not current.get("enabled", True)):
+        chat_download_config.need_check = True
+        node.is_running = True
+        return
+    if current is not None and current.get("listen") and not (node.start_offset_id or node.end_offset_id):
+        chat_download_config.need_check = True
+        node.is_running = True
+        return
+    if _organizer_plugin_for(node.chat_id):
+        if _organizer_runtime is None:
+            chat_download_config.need_check = True
+            logger.warning("Organizer channel skipped: explicit runtime opt-in is disabled")
+            return
+        if not (node.start_offset_id or node.end_offset_id):
+            chat_download_config.need_check = True
+            logger.warning("Organizer backfill requires an explicit bounded message ID range")
+            return
+        channel = _organizer_channel(node.chat_id)
+        if not channel:
+            chat_download_config.need_check = True
+            logger.warning("Organizer channel configuration is unavailable")
+            return
+        spec = {}
+        if node.start_offset_id:
+            spec["start_id"] = node.start_offset_id
+        if node.end_offset_id:
+            spec["end_id"] = node.end_offset_id
+        if node.limit:
+            spec["limit"] = node.limit
+        await _organizer_runtime.enqueue_backfill(channel["id"], spec)
+        chat_download_config.need_check = True
+        node.is_running = True
+        return
     messages_iter = get_chat_history_v2(
         client,
         node.chat_id,
@@ -620,7 +837,8 @@ async def run_until_all_task_finish():
             if not value.need_check or value.total_task != value.finish_task:
                 finish = False
 
-        if (not app.bot_token and finish) or app.restart_program:
+        organizer_active = _organizer_runtime is not None and _organizer_runtime.running
+        if (not app.bot_token and finish and not organizer_active) or app.restart_program:
             break
 
         await asyncio.sleep(1)
@@ -648,7 +866,9 @@ async def stop_server(client: pyrogram.Client):
 
 def main():
     """Main function of the downloader."""
+    global _organizer_runtime
     tasks = []
+    _organizer_runtime = None
     client = HookClient(
         "media_downloader",
         api_id=app.api_id,
@@ -660,11 +880,15 @@ def main():
     )
     try:
         app.pre_run()
-        init_web(app)
+        _organizer_runtime = _build_organizer_runtime(client)
+        init_web(app, organizer_runtime=_organizer_runtime)
 
         set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
 
         app.loop.run_until_complete(start_server(client))
+        if _organizer_runtime is not None:
+            # The existing user session stays no_updates=True; runtime uses bounded history polling.
+            app.loop.run_until_complete(_organizer_runtime.start())
         logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
 
         app.loop.create_task(download_all_chat(client))
@@ -683,6 +907,9 @@ def main():
         logger.exception("{}", e)
     finally:
         app.is_running = False
+        if _organizer_runtime is not None:
+            # Stop organizer workers before the shared Telegram client is closed.
+            app.loop.run_until_complete(_organizer_runtime.stop())
         if app.bot_token:
             app.loop.run_until_complete(stop_download_bot())
         app.loop.run_until_complete(stop_server(client))

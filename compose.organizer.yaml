@@ -1,0 +1,36 @@
+services:
+  telegram_media_downloader:
+    image: telegram-media-organizer:live
+    build:
+      context: .
+      dockerfile: Dockerfile.organizer
+    container_name: telegram_media_downloader_organizer
+    working_dir: /app
+    command: ["python", "organizer_entrypoint.py"]
+    environment:
+      TZ: Asia/Shanghai
+      PYTHONUNBUFFERED: "1"
+      TDL_CONFIG: /config/config.yaml
+      TDL_ORGANIZER_RUNTIME: "1"
+      TDL_ORGANIZER_STATE_DIR: /config/organizer-state-live
+    ports:
+      - "5000:5000"
+    volumes:
+      - ./:/config
+      - ./sessions:/app/sessions
+      - ./log:/app/log
+      - ./temp:/app/temp
+      - ./downloads:/app/downloads
+      - ./organized:/app/tg_downloader
+      - ./rclone:/.config/rclone
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - 'import json,time; from pathlib import Path; h=json.loads(Path("/config/organizer-state-live/runtime-health.json").read_text()); assert h.get("ready") is True and time.time()-h["updated_unix"]<20'
+      interval: 20s
+      timeout: 5s
+      start_period: 120s
+      retries: 3

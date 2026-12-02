@@ -95,6 +95,7 @@ class CloudDrive:
         local_file_path: str,
         progress_callback: Callable = None,
         progress_args: tuple = (),
+        retain_source: bool = False,
     ) -> bool:
         """Use Rclone upload file"""
         upload_status: bool = False
@@ -132,7 +133,7 @@ class CloudDrive:
                     if "Transferred" in s and "100%" in s and "1 / 1" in s:
                         logger.info(f"upload file {local_file_path} success")
                         drive_config.total_upload_success_file_count += 1
-                        if drive_config.after_upload_file_delete:
+                        if drive_config.after_upload_file_delete and not retain_source:
                             os.remove(local_file_path)
                         if drive_config.before_upload_file_zip:
                             os.remove(zip_file_path)
@@ -167,7 +168,8 @@ class CloudDrive:
 
     @staticmethod
     def aligo_upload_file(
-        drive_config: CloudDriveConfig, save_path: str, local_file_path: str
+        drive_config: CloudDriveConfig, save_path: str, local_file_path: str,
+        retain_source: bool = False,
     ):
         """aliyun upload file"""
         upload_status: bool = False
@@ -205,7 +207,7 @@ class CloudDrive:
 
             if len(res) > 0:
                 drive_config.total_upload_success_file_count += len(res)
-                if drive_config.after_upload_file_delete:
+                if drive_config.after_upload_file_delete and not retain_source:
                     os.remove(local_file_path)
 
                 if drive_config.before_upload_file_zip:

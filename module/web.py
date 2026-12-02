@@ -29,6 +29,8 @@ _login_manager = LoginManager()
 _login_manager.login_view = "login"
 _login_manager.init_app(_flask_app)
 web_login_users: dict = {}
+_organizer_runtime = None
+_active_flask_app = None
 deAesCrypt = AesBase64("1234123412ABCDEF", "ABCDEF1234123412")
 
 
@@ -57,7 +59,34 @@ def load_user(_):
 
 def get_flask_app() -> Flask:
     """get flask app instance"""
-    return _flask_app
+    return _active_flask_app if _active_flask_app is not None else _flask_app
+
+
+def create_live_web_app(organizer_runtime, legacy_app=None):
+    """Mount secure management at / and preserve the original UI at /legacy/.
+
+    Management owns a separate random persisted secret and cookie; legacy
+    Flask-Login sessions must never authenticate organizer API requests.
+    """
+    from module.organizer_web import create_app
+    from werkzeug.middleware.dispatcher import DispatcherMiddleware
+
+    legacy = legacy_app if legacy_app is not None else _flask_app
+    management = create_app(organizer_runtime.service)
+    legacy.config["SESSION_COOKIE_NAME"] = "tdl_legacy_session"
+    legacy_paths = {rule.rule for rule in legacy.url_map.iter_rules()
+                    if rule.rule != "/" and not rule.rule.startswith("/static/") and "<" not in rule.rule}
+    mounted = DispatcherMiddleware(management.wsgi_app, {"/legacy": legacy})
+
+    def dispatch(environ, start_response):
+        # Legacy templates use absolute action URLs. Preserve those exact
+        # endpoints without sharing login or CSRF state with management.
+        if environ.get("PATH_INFO", "") in legacy_paths:
+            return legacy.wsgi_app(environ, start_response)
+        return mounted(environ, start_response)
+
+    management.wsgi_app = dispatch
+    return management
 
 
 def run_web_server(app: Application):
@@ -71,17 +100,18 @@ def run_web_server(app: Application):
 
 
 # pylint: disable = W0603
-def init_web(app: Application):
+def init_web(app: Application, organizer_runtime=None):
     """
-    Set the value of the users variable.
+    Set legacy web authentication and optionally bind the shared runtime.
 
-    Args:
-        users: The list of users to set.
-
-    Returns:
-        None.
+    The additional argument is optional: direct callers and the original UI
+    continue to work unchanged when organizer integration is disabled.
     """
-    global web_login_users
+
+    global web_login_users, _organizer_runtime, _active_flask_app
+    _organizer_runtime = organizer_runtime
+    _active_flask_app = create_live_web_app(organizer_runtime) if organizer_runtime is not None else None
+    _flask_app.config["LOGIN_DISABLED"] = not bool(app.web_login_secret)
     if app.web_login_secret:
         web_login_users = {"root": app.web_login_secret}
     else:
@@ -146,10 +176,16 @@ def index():
 @_flask_app.route("/get_download_status")
 @login_required
 def get_download_speed():
-    """Get download speed"""
+    """Get download speed from the real legacy/runtime progress source."""
+    speed = get_total_download_speed()
+    if _organizer_runtime is not None:
+        try:
+            speed = _organizer_runtime.downloads().get("download_speed", speed)
+        except Exception:
+            pass
     return (
         '{ "download_speed" : "'
-        + format_byte(get_total_download_speed())
+        + format_byte(speed)
         + '/s" , "upload_speed" : "0.00 B/s" } '
     )
 
@@ -161,11 +197,17 @@ def web_set_download_state():
     state = request.args.get("state")
 
     if state == "continue" and get_download_state() is DownloadState.StopDownload:
-        set_download_state(DownloadState.Downloading)
+        if _organizer_runtime is not None:
+            _organizer_runtime.set_download_state("continue")
+        else:
+            set_download_state(DownloadState.Downloading)
         return "pause"
 
     if state == "pause" and get_download_state() is DownloadState.Downloading:
-        set_download_state(DownloadState.StopDownload)
+        if _organizer_runtime is not None:
+            _organizer_runtime.set_download_state("pause")
+        else:
+            set_download_state(DownloadState.StopDownload)
         return "continue"
 
     return state
@@ -190,7 +232,13 @@ def get_download_list():
     result = "["
     for chat_id, messages in download_result.items():
         for idx, value in messages.items():
-            is_already_down = value["down_byte"] == value["total_size"]
+            explicit_status = value.get("status")
+            is_already_down = (explicit_status == "completed" or
+                               explicit_status != "downloading" and
+                               value["down_byte"] == value["total_size"])
+            progress = (100 if is_already_down else
+                        round(value["down_byte"] / value["total_size"] * 100, 1)
+                        if value["total_size"] else 0)
 
             if already_down and not is_already_down:
                 continue
@@ -210,7 +258,7 @@ def get_download_list():
                 + '" ,"download_progress":"'
             )
             result += (
-                f'{round(value["down_byte"] / value["total_size"] * 100, 1)}'
+                f'{progress}'
                 + '" ,"download_speed":"'
                 + download_speed
                 + '" ,"save_path":"'

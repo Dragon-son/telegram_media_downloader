@@ -14,6 +14,21 @@ ENV/
 downloads/
 log/
 sessions/
+# Runtime state and credentials must never enter release layers.
+config.yaml
+data.yaml
+.env
+.env.*
+*.session
+*.session-*
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+auth.json
+session.secret
+bootstrap.token
+organizer-state*/
 temp/
 tests/
 Makefile

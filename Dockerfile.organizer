@@ -1,0 +1,8 @@
+# Reuse the verified installed downloader dependency environment.
+# Build with --pull=false; no dependency changes are made to production.
+FROM tangyoha/telegram_media_downloader:latest
+WORKDIR /app
+COPY --chown=1000:1001 . /app
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+EXPOSE 5000
+CMD ["python", "organizer_entrypoint.py"]

@@ -102,6 +102,55 @@ docker-compose down
 docker-compose up -d
 ```
 
+## Organizer 工作台：在线启动与登录
+
+`Dockerfile.organizer` 构建的工作台镜像默认启动 `organizer_entrypoint.py`，连接 Telegram 并启用整理运行时，不再默认启动离线管理服务。使用 `compose.organizer.yaml` 时可设置 `COMPOSE_FILE=compose.organizer.yaml`；已有部署请保留自己的配置、会话、下载目录和 `organizer-state-live` 挂载，不要直接覆盖为示例路径。
+
+```sh
+export COMPOSE_FILE=compose.organizer.yaml
+docker compose build
+# 只验证配置，不连接 Telegram，也不创建或更换 session
+docker compose run --rm telegram_media_downloader python organizer_entrypoint.py --check
+# 首次登录：只授权用户账号，不启动下载、机器人或监听
+docker compose run --rm -it telegram_media_downloader python organizer_entrypoint.py --login
+# 登录完成后启动在线服务
+docker compose up -d
+```
+
+在自己的 NAS/服务器终端输入手机号、Telegram 验证码和两步验证密码；不要把这些内容发到聊天、日志或第三方 session 生成器。用户会话保存于挂载的 `sessions/media_downloader.session`，后台缺少有效会话时会提示先使用 `-it --login`，不会静默进入离线模式。
+
+更换账号或会话时，先停止在线实例，再显式备份并重新登录：
+
+```sh
+docker compose stop telegram_media_downloader
+docker compose run --rm -it telegram_media_downloader python organizer_entrypoint.py --login --replace-session
+docker compose up -d
+```
+
+`--replace-session` 只备份目标用户会话及其 SQLite 附属文件，不清空整个 `sessions` 目录，不删除机器人会话。登录与在线服务使用同一排他锁；出现会话占用时，先停止占用实例，不要并行登录。默认前台启动 `docker compose run --rm -it telegram_media_downloader` 也支持原生首次授权；`--login` 则保证授权后直接退出，不执行媒体任务。
+
+确实需要隔离的离线管理时才显式指定：
+
+```sh
+docker compose run --rm --service-ports telegram_media_downloader python organizer_entrypoint.py --offline
+```
+
+此模式不读取 Telegram 会话，也不表示账号已连接。普通 `compose run` 默认不发布服务端口；持续使用网页请用 `compose up -d`。
+
+### 取消单个下载任务
+
+工作台的下载队列支持按真实任务 ID 取消，不必暂停整个下载器。排队任务立即标记“已取消”；运行或下载中的任务先显示“正在取消”，实际停止后才显示“已取消”。展开消息组可分别操作子任务，传输卡片也会为有可靠任务身份的下载提供入口。全局“暂停下载 / 继续下载”仍保留。
+
+取消不会删除已下载文件、未完成缓存、整理作品或 Telegram 消息，也不会取消其他任务。已进入原子发布的“整理中”任务不可中途取消，避免留下半份作品；界面会明确提示。取消历史补采仅停止该批次后续扫描，已经生成的独立消息任务需分别取消。取消记录保留在历史中，可用“已取消”状态筛选，重启不会自动继续。
+
+接口及验证边界见 [工作台 API](docs/organizer-control-api.md)。离线回归工具 `tools/verify_job_cancellation_http.py` 使用真实本地 HTTP、共享持久队列、注入的下载传输和实际整理引擎，不连接 Telegram、不复用生产会话。
+
+### Emby 评级与消息日期
+
+整理任务可从固定下拉框选择 Emby 自定义评级：未设置、G、PG、PG-13、R、NC-17、TV-Y、TV-Y7、TV-G、TV-PG、TV-14、TV-MA。所选字符串写入与作品同名的 NFO 文件（如 `电影名称.nfo`）中的 `<customrating>`，未设置则不写。评级在入队时固定，后续编辑频道不会改写已入队任务的评级。
+
+有效消息日期写入 `<premiered>YYYY-MM-DD</premiered>` 和 `<year>YYYY</year>`；无日期或日期无效时省略这两个字段。普通下载任务不使用评级。仓库不携带 Emby 插件脚本；已有部署的可编辑脚本和版本历史保留不变，新安装需由管理员显式创建或导入 Emby 规则。
+
 ## 升级安装
 
 ```sh

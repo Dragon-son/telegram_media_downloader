@@ -170,6 +170,9 @@ class TaskNode:
         self.media_group_ids: dict = {}
         self.media_group_ids_lock: Lock = Lock()
         self.download_status: dict = {}
+        self.organizer_managed: bool = False
+        self.organizer_policy: dict = {}
+        self.organizer_media_types: Optional[list] = None
         self.upload_status: dict = {}
         self.upload_stat_dict: dict = {}
         self.topic_id = topic_id
@@ -301,6 +304,11 @@ class ChatDownloadConfig:
 
         # need storage
         self.download_filter: str = None
+        self.organizer_plugin: str = ""
+        self.organizer_channel_id: Optional[str] = None
+        # Missing persisted policy means an imported legacy task: retain startup resume.
+        self.startup_history_policy: str = "legacy_resume"
+        self.enabled: bool = True
         self.ids_to_retry: list = []
         self.last_read_message_id = 0
         self.total_task: int = 0
@@ -372,6 +380,7 @@ class Application:
         self.total_download_task = 0
 
         self.chat_download_config: dict = {}
+        self.organizer_config_store = None  # Bound only by the opt-in runtime builder.
 
         self.save_path = os.path.join(os.path.abspath("."), "downloads")
         self.temp_save_path = os.path.join(os.path.abspath("."), "temp")
@@ -588,6 +597,12 @@ class Application:
             for item in chat:
                 if "chat_id" in item:
                     self.chat_download_config[item["chat_id"]] = ChatDownloadConfig()
+                    self.chat_download_config[item["chat_id"]].organizer_channel_id = item.get("id")
+                    self.chat_download_config[item["chat_id"]].organizer_plugin = item.get("organizer", "") or ""
+                    self.chat_download_config[item["chat_id"]].startup_history_policy = item.get(
+                        "startup_history_policy", "legacy_resume"
+                    )
+                    self.chat_download_config[item["chat_id"]].enabled = item.get("enabled", not item.get("disabled", False))
                     self.chat_download_config[
                         item["chat_id"]
                     ].last_read_message_id = item.get("last_read_message_id", 0)
@@ -689,6 +704,8 @@ class Application:
         local_file_path: str,
         progress_callback: Callable = None,
         progress_args: tuple = (),
+        *,
+        retain_source: bool = False,
     ) -> bool:
         """Upload file"""
 
@@ -703,13 +720,13 @@ class Application:
                 local_file_path,
                 progress_callback,
                 progress_args,
+                retain_source=retain_source,
             )
         elif self.cloud_drive_config.upload_adapter == "aligo":
             ret = await self.loop.run_in_executor(
                 self.executor,
-                CloudDrive.aligo_upload_file(
-                    self.cloud_drive_config, self.save_path, local_file_path
-                ),
+                CloudDrive.aligo_upload_file,
+                self.cloud_drive_config, self.save_path, local_file_path, retain_source,
             )
 
         return ret
@@ -834,6 +851,8 @@ class Application:
         immediate: bool
             If update config immediate,default True
         """
+        config_store = getattr(self, "organizer_config_store", None)
+        runtime_updates = []
         # TODO: fix this not exist chat
         if not self.app_data.get("chat") and self.config.get("chat"):
             self.app_data["chat"] = [
@@ -863,7 +882,14 @@ class Application:
             if idx >= len(self.app_data["chat"]):
                 self.app_data["chat"].append({})
 
-            if value.finish_task:
+            if config_store is not None:
+                # Match fresh YAML by identity, never by the stale snapshot/list index.
+                update = {"id": value.organizer_channel_id, "chat_id": key,
+                          "ids_to_retry": value.ids_to_retry}
+                if value.finish_task:
+                    update["last_read_message_id"] = value.last_read_message_id + 1
+                runtime_updates.append(update)
+            elif value.finish_task:
                 self.config["chat"][idx]["last_read_message_id"] = (
                     value.last_read_message_id + 1
                 )
@@ -897,8 +923,13 @@ class Application:
         self.config["group_add_advertisement"] = self.group_add_advertisement
 
         if immediate:
-            with open(self.config_file, "w", encoding="utf-8") as yaml_file:
-                _yaml.dump(self.config, yaml_file)
+            if config_store is not None:
+                # Management owns settings; persist runtime fields under its same
+                # lock/fresh read/atomic merge, without reloading live task objects.
+                config_store.merge_runtime({"chat": runtime_updates}, require_identity=True)
+            else:
+                with open(self.config_file, "w", encoding="utf-8") as yaml_file:
+                    _yaml.dump(self.config, yaml_file)
 
         if immediate:
             with open(self.app_data_file, "w", encoding="utf-8") as yaml_file:

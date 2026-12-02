@@ -98,6 +98,7 @@ async def update_download_status(
         _download_result[chat_id][message_id][
             "each_second_total_download"
         ] = each_second_total_download
+        _download_result[chat_id][message_id]["status"] = "downloading"
     else:
         each_second_total_download = down_byte
         _download_result[chat_id][message_id] = {
@@ -109,6 +110,7 @@ async def update_download_status(
             "download_speed": down_byte / (cur_time - start_time),
             "each_second_total_download": each_second_total_download,
             "task_id": node.task_id,
+            "status": "downloading",
         }
         _total_download_size += down_byte
 
@@ -120,3 +122,22 @@ async def update_download_status(
         _total_download_speed = max(_total_download_speed, 0)
         _total_download_size = 0
         _last_download_time = cur_time
+
+
+def finish_download_status(chat_id: int, message_id: int, verified_size: int) -> bool:
+    """Record completion only after the downloader verified the final file."""
+    if isinstance(verified_size, bool) or not isinstance(verified_size, int) or verified_size < 0:
+        return False
+    bucket = _download_result.get(chat_id)
+    if not isinstance(bucket, dict):
+        return False
+    item = bucket.get(message_id)
+    if not isinstance(item, dict):
+        return False
+    item["down_byte"] = verified_size
+    item["total_size"] = verified_size
+    item["download_speed"] = 0
+    item["end_time"] = time.time()
+    item["each_second_total_download"] = 0
+    item["status"] = "completed"
+    return True
