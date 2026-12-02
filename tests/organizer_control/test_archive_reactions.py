@@ -156,6 +156,24 @@ class ArchiveReactionTests(unittest.TestCase):
         self.assertEqual([{"emoji": "👍", "count": 4}], saved["reaction_counts"])
         self.assertEqual("2026-12-02T05:00:00+00:00", saved["reaction_counts_checked_at"])
 
+    def test_delete_after_reaction_refresh_uses_same_archive_folder(self):
+        self.service.runtime = SimpleNamespace(refresh_archive_reactions=lambda job_id, index: {
+            "chat_id": self.message["chat_id"],
+            "message_id": self.message["message_id"],
+            "chat_title": "来源频道-已更新",
+            "source_url": "https://t.me/source_channel/42",
+            "reaction_counts": [{"emoji": "❤️", "count": 9}],
+            "reaction_counts_checked_at": "2026-12-02T05:02:00+00:00",
+        })
+        refreshed = self.service.refresh_archive_reactions(self.job["id"], 0)
+        self.assertEqual([{"emoji": "❤️", "count": 9}], refreshed["reaction_counts"])
+        entry = self.service.archives()["archives"][0]
+        deleted = self.service.delete_archive(self.job["id"], 0, {
+            "delete_files": True, "expected_revision": entry["deletion_revision"]})
+        self.assertTrue(deleted["deleted"])
+        self.assertFalse(Path(entry["directory"]).exists())
+        self.assertEqual(0, self.service.archives()["total"])
+
 
 if __name__ == "__main__":
     unittest.main()

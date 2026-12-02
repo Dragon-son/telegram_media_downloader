@@ -281,7 +281,7 @@ service.delete_archive(job_id, index, {'delete_files': True, 'expected_revision'
     def test_public_archives_recovers_index_replace_before_directory_fsync_last_item(self):
         self.assert_public_crash_recovery('index-replaced', last=True)
 
-    def test_public_archives_preserves_unknown_quarantine_and_fails_closed(self):
+    def test_public_archives_finishes_folder_delete_after_crash_with_extra_content(self):
         spec = self.spec()
         self.crash_delete('commit', 0, spec['expected_revision'])
         journals = self.out / '.organizer/deletions'
@@ -292,21 +292,13 @@ service.delete_archive(job_id, index, {'delete_files': True, 'expected_revision'
         response = client.get('/api/organizer/archives')
         self.assertEqual(response.status_code, 200, response.get_json())
         self.assertEqual(response.get_json()['total'], 1)
-        self.assertFalse(response.get_json()['archives'][0]['deletable'])
-        self.assertEqual(unknown.read_bytes(), b'keep unknown synthetic bytes')
-        self.assertTrue(list(journals.iterdir()))
-        self.assertTrue((quarantine / '.organizer-item.json').is_file())
-        self.assertNotIn('archive_deleted', self.jobs.get(self.job['id'])['result']['items'][0])
-        with self.assertRaises(ConflictError):
-            self.service.delete_archive(self.job['id'], 0, spec)
-        self.assertEqual(unknown.read_bytes(), b'keep unknown synthetic bytes')
-        unknown.unlink()  # simulate explicit operator review, not application cleanup
-        self.assertEqual(client.get('/api/organizer/archives').get_json()['total'], 1)
+        self.assertFalse(unknown.exists())
         self.assertEqual(list(journals.iterdir()), [])
         self.assertEqual(list((self.out / '.organizer/deleted').iterdir()), [])
         self.assertTrue(self.jobs.get(self.job['id'])['result']['items'][0]['archive_deleted'])
+        self.assertTrue(Path(self.result['items'][1]['directory']).is_dir())
 
-    def test_public_archives_large_video_polls_read_bounded_bytes_and_delete_checks_full_sha(self):
+    def test_public_archives_large_video_polls_read_bounded_bytes_and_delete_ignores_changed_contents(self):
         message = copy.deepcopy(self.message)
         message.update(chat_id=99, message_id=100, media_group_id='large')
         paths = {}
@@ -343,17 +335,19 @@ service.delete_archive(job_id, index, {'delete_files': True, 'expected_revision'
         os.utime(video, ns=(before.st_atime_ns, before.st_mtime_ns))
         self.assertEqual((video.stat().st_ino, video.stat().st_size, video.stat().st_mtime_ns),
                          (before.st_ino, before.st_size, before.st_mtime_ns))
-        # A stat-identical forgery retains the optimistic token, but not deletion permission.
+        # Folder identity is unchanged; media bytes are intentionally not part of delete authorization.
         after = self.service.archives(limit=1)['archives'][0]
         self.assertEqual(after['deletion_revision'], entry['deletion_revision'])
         before_index = (self.out / '.organizer/index.json').read_bytes()
         read_bytes.update(total=0, large_media=0)
-        with mock.patch.object(os, 'read', measured_read), self.assertRaisesRegex(ConflictError, 'contents changed'):
-            self.service.delete_archive(job['id'], entry['index'], {
+        with mock.patch.object(os, 'read', measured_read):
+            outcome = self.service.delete_archive(job['id'], entry['index'], {
                 'delete_files': True, 'expected_revision': entry['deletion_revision']})
-        self.assertGreaterEqual(read_bytes['large_media'], 16 * 1024 * 1024, read_bytes)
-        self.assertEqual((self.out / '.organizer/index.json').read_bytes(), before_index)
-        self.assertTrue(all(Path(item['directory']).is_dir() for item in result['items']))
+        self.assertTrue(outcome['deleted'])
+        self.assertEqual(read_bytes['large_media'], 0, read_bytes)
+        self.assertNotEqual((self.out / '.organizer/index.json').read_bytes(), before_index)
+        self.assertFalse(Path(result['items'][entry['index']]['directory']).exists())
+        self.assertTrue(Path(result['items'][1 - entry['index']]['directory']).is_dir())
         self.assertEqual(list((self.out / '.organizer/deletions').iterdir()), [])
         self.assertEqual(list((self.out / '.organizer/deleted').iterdir()), [])
 
@@ -423,16 +417,15 @@ service.delete_archive(job_id, index, {'delete_files': True, 'expected_revision'
                     self.assertNotIn('archive_deleted', self.jobs.get(self.job['id'])['result']['items'][0])
                     self.assertTrue(Path(removed['directory']).is_dir())
 
-    def test_unmanaged_file_disables_entry_and_reports_reason(self):
+    def test_unmanaged_file_does_not_block_deleting_its_work_folder(self):
         spec = self.spec()
         unknown = Path(self.result['items'][0]['directory']) / 'keep.txt'
         unknown.write_bytes(b'keep')
         entry = self.entry()
-        self.assertFalse(entry['deletable'])
-        self.assertIn('unknown', entry['deletion_reason'])
-        with self.assertRaises(ConflictError):
-            self.service.delete_archive(self.job['id'], 0, spec)
-        self.assertEqual(unknown.read_bytes(), b'keep')
+        self.assertTrue(entry['deletable'], entry)
+        outcome = self.service.delete_archive(self.job['id'], 0, spec)
+        self.assertTrue(outcome['deleted'])
+        self.assertFalse(unknown.exists())
 
 
 if __name__ == '__main__':

@@ -117,7 +117,23 @@ class ItemDeletionTests(DeleteFixture):
         self.assertEqual(len(self.manifest()['_deleted']), 1)
         self.assert_sources()
 
-    def test_large_media_listing_does_not_stream_content_but_delete_still_verifies_digest(self):
+    def test_reaction_snapshot_refresh_does_not_change_archive_source_identity_for_delete(self):
+        revision = self.status()['deletion_revision']
+        refreshed = copy.deepcopy(self.result)
+        refreshed['source'].update({
+            'chat_title': '来源频道',
+            'source_url': 'https://t.me/source/42',
+            'reaction_counts': [{'emoji': '👍', 'count': 8}],
+            'reaction_counts_checked_at': '2026-12-02T05:02:00+00:00',
+        })
+        status = self.engine.archive_deletion_status(self.out, refreshed, 0)
+        self.assertTrue(status['deletable'], status)
+        self.assertEqual(status['deletion_revision'], revision)
+        self.assertTrue(self.engine.delete_archive_item(self.out, refreshed, 0, revision)['deleted'])
+        self.assertFalse(Path(self.result['items'][0]['directory']).exists())
+        self.assert_sources()
+
+    def test_large_media_listing_and_delete_do_not_stream_file_contents(self):
         media = self.root / 'large.mp4'
         media.write_bytes(b'v' * (2 * 1024 * 1024))
         poster = self.root / 'large-poster.jpg'
@@ -136,11 +152,11 @@ class ItemDeletionTests(DeleteFixture):
             return original_read(fd, amount)
         with mock.patch.object(_deletion.os, 'read', reject_large_content):
             status = self.engine.archive_deletion_status(self.root / 'large-out', result, 0)
-        self.assertTrue(status['deletable'], status)
-        self.assertEqual(2 * 1024 * 1024, Path(result['items'][0]['video']).stat().st_size)
-        # Reaching the destructive path hashes all media and checks manifest SHA.
-        self.assertTrue(self.engine.delete_archive_item(self.root / 'large-out', result, 0,
-                                                        status['deletion_revision'])['deleted'])
+            self.assertTrue(status['deletable'], status)
+            outcome = self.engine.delete_archive_item(self.root / 'large-out', result, 0,
+                                                      status['deletion_revision'])
+        self.assertTrue(outcome['deleted'])
+        self.assertFalse(Path(result['items'][0]['directory']).exists())
         self.assertEqual(media.read_bytes(), b'v' * (2 * 1024 * 1024))
 
     def test_changed_metadata_and_media_are_still_deleted_with_the_work_folder(self):

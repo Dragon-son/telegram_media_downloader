@@ -1,8 +1,9 @@
-"""Fail-closed item deletion. Call only while holding archive.lock.
+"""Folder-scoped item deletion. Call only while holding archive.lock.
 
 The index is the commit point. Before commit a quarantined directory is restored;
-after commit only the journal's verified files are unlinked, with restartable GC.
-Deletion never changes the archive publication transaction (siblings own it).
+after commit the journal's owned directory is safely purged, with restartable GC.
+File contents are not part of deletion authorization. Deletion never changes the
+archive publication transaction (siblings own it).
 """
 import copy
 import hashlib
@@ -18,7 +19,6 @@ from .errors import OrganizerError
 INDEX = '.organizer/index.json'
 JOURNALS = '.organizer/deletions'
 QUARANTINE = '.organizer/deleted'
-MARKER = '.organizer-item.json'
 
 
 def digest_file(fs, relative):
@@ -55,123 +55,30 @@ def _hex(value, length):
     return isinstance(value, str) and re.fullmatch('[0-9a-f]{' + str(length) + '}', value)
 
 
-def _paths(item):
-    directory = validate_relative(item['relative_directory'])
-    files = {}
-    directories = {''}
-    if not isinstance(item.get('files'), list) or not item['files']:
-        raise OrganizerError('Archive has no verifiable file inventory')
-    for record in item['files']:
-        relative = validate_relative(record['relative_path'])
-        if not relative.startswith(directory + '/'):
-            raise OrganizerError('Archive file escapes item directory')
-        name = validate_relative(relative[len(directory) + 1:])
-        if name in files or not _hex(record.get('sha256'), 64):
-            raise OrganizerError('归档缺少完整性摘要或清单冲突；请重新整理后再删除')
-        if type(record.get('size')) is not int or record['size'] < 0:
-            raise OrganizerError('Invalid archive file size')
-        files[name] = record
-        parent = name.rpartition('/')[0]
-        while parent:
-            directories.add(parent)
-            parent = parent.rpartition('/')[0]
-    if set(files) & directories:
-        raise OrganizerError('Archive file/directory conflict')
-    return directory, files, directories
-
-
-def _inventory(fs, location, item, source_key, transaction, *, expected=None, partial=False,
-               hash_contents=True):
-    """Enumerate exact declared tree, rejecting extras, links and byte changes.
-
-    Listing computes an optimistic stat-based revision instead of hashing every
-    movie on every eight-second UI poll. The destructive operation always hashes
-    every byte before commit; the revision binds path, inode, size and mtime.
-    """
-    _, files, dirs = _paths(item)
-    allowed_files = set(files) | {MARKER}
-    allowed_dirs = dirs
-    found = {}
-    if expected is not None:
-        if (not isinstance(expected, dict) or set(expected) != allowed_files | allowed_dirs or
-                any(not isinstance(v, dict) for v in expected.values())):
-            raise OrganizerError('Invalid deletion inventory')
-
-    def visit(fd, prefix):
-        info = os.fstat(fd)
-        path = prefix
-        found[path] = {'kind': 'dir', 'identity': [info.st_dev, info.st_ino]}
-        if expected is not None and found[path] != expected[path]:
-            raise OrganizerError('Archive directory changed during deletion')
-        for name in sorted(os.listdir(fd)):
-            path = prefix + '/' + name if prefix else name
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if path in allowed_dirs and stat.S_ISDIR(info.st_mode):
-                child = os.open(name, DIR_FLAGS, dir_fd=fd)
-                try:
-                    visit(child, path)
-                finally:
-                    os.close(child)
-            elif path in allowed_files and stat.S_ISREG(info.st_mode):
-                child = os.open(name, FILE_FLAGS, dir_fd=fd)
-                try:
-                    before = os.fstat(child)
-                    if signature(before) != signature(info):
-                        raise OrganizerError('Archive file was replaced')
-                    digest = hashlib.sha256()
-                    chunks = []
-                    length = 0
-                    # Hash small metadata/image files on list refresh, but do not
-                    # stream large media until a delete is explicitly confirmed.
-                    verify_content = hash_contents or before.st_size <= 1024 * 1024
-                    if path == MARKER or verify_content:
-                        while True:
-                            data = os.read(child, 1024 * 1024)
-                            if not data:
-                                break
-                            digest.update(data)
-                            if path == MARKER:
-                                length += len(data)
-                                if length > 16384:
-                                    raise OrganizerError('Oversized ownership marker')
-                                chunks.append(data)
-                    if signature(before) != signature(os.fstat(child)):
-                        raise OrganizerError('Archive file changed during deletion')
-                finally:
-                    os.close(child)
-                sha = digest.hexdigest() if path == MARKER or verify_content else None
-                if path == MARKER:
-                    marker = json.loads(b''.join(chunks))
-                    if marker != {'source_key': source_key, 'transaction': transaction, 'key': item['key']}:
-                        raise OrganizerError('Archive ownership marker mismatch')
-                elif before.st_size != files[path]['size']:
-                    raise OrganizerError('Archive file size changed; refusing deletion')
-                elif verify_content and sha != files[path]['sha256']:
-                    raise OrganizerError('Archive file contents changed; refusing deletion')
-                found[path] = {'kind': 'file', 'identity': signature(before)}
-                if sha is not None:
-                    found[path]['sha256'] = sha
-                if expected is not None and found[path] != expected[path]:
-                    raise OrganizerError('Archive file identity changed during deletion')
-            else:
-                raise OrganizerError('Archive contains unknown files, symlinks or unsafe entries')
-    fd = fs.open_dir(location)
-    try:
-        visit(fd, '')
-    finally:
-        os.close(fd)
-    if not partial and set(found) != allowed_files | allowed_dirs:
-        raise OrganizerError('Archive inventory is incomplete')
-    return found
+def _source_identity(source):
+    """Return immutable Telegram source identity, excluding mutable message metadata."""
+    if not isinstance(source, dict):
+        return None
+    chat_id = source.get('chat_id')
+    if type(chat_id) not in (int, str) or not str(chat_id):
+        return None
+    group_id = source.get('media_group_id')
+    if group_id is not None and str(group_id):
+        return ('group', str(chat_id), str(group_id))
+    message_id = source.get('message_id')
+    if type(message_id) not in (int, str) or not str(message_id):
+        return None
+    return ('message', str(chat_id), str(message_id))
 
 
 def _select(fs, index, source_key, reference, item):
     manifest = index['archives'].get(source_key)
     if not isinstance(manifest, dict):
         return None, None
-    for field in ('plugin_id', 'plugin_version', 'source'):
-        if manifest.get(field) != reference.get(field):
-            raise OrganizerError('Archive source/version changed; refresh the archive list')
+    if (manifest.get('plugin_id') != reference.get('plugin_id') or
+            manifest.get('plugin_version') != reference.get('plugin_version') or
+            _source_identity(manifest.get('source')) != _source_identity(reference.get('source'))):
+        raise OrganizerError('Archive source/version changed; refresh the archive list')
     matches = [record for record in manifest['items'] if record.get('key') == item.get('key')]
     if not matches:
         return manifest, None

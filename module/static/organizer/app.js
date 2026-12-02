@@ -968,7 +968,8 @@
       else fallback();
       const copy = el('div', 'archive-copy'); copy.append(el('h3', '', printable(item.title, '未命名作品')), el('p', 'archive-author', printable(item.author, '未报告作者')));
       if (item.plot) copy.append(el('p', 'archive-plot', item.plot));
-      copy.append(button('作品详情 →', null, () => archiveDetail(item), 'text-link'), archiveDeleteControls(item)); card.append(poster, copy); return card;
+      copy.append(button('作品详情 →', null, () => archiveDetail(item), 'text-link'));
+      copy.append(archiveReactionRow(item), archiveDeleteControls(item)); card.append(poster, copy); return card;
     }));
     renderPagination($('archives-pagination'), body.total, state.archiveOffset, body.archives.length, ARCHIVE_SIZE, offset => { state.archiveOffset = offset; void loadResource('archives'); });
     if (state.archiveBusy) $('archives-pagination').querySelectorAll('button').forEach(node => { node.disabled = true; });
@@ -1061,25 +1062,19 @@
   }
   function archiveReactionRow(item) {
     const row = el('div', 'archive-reaction-row');
+    const values = el('span', 'archive-reaction-values'); values.setAttribute('aria-live', 'polite');
+    const counts = (Array.isArray(item.reaction_counts) ? item.reaction_counts : [])
+      .filter(reaction => isObject(reaction) && Number.isSafeInteger(reaction.count) && reaction.count >= 0)
+      .map(reaction => {
+        const label = typeof reaction.emoji === 'string' && reaction.emoji
+          ? reaction.emoji : (typeof reaction.label === 'string' && reaction.label ? reaction.label : '');
+        return label ? `${label} ${reaction.count}` : '';
+      }).filter(Boolean);
+    values.textContent = counts.join(' · ');
     const refresh = button('', 'refresh', node => run(node, () => refreshArchiveReactions(item)), 'icon-button archive-reaction-refresh');
     refresh.setAttribute('aria-label', '刷新反应数量'); refresh.title = '重新读取这条 Telegram 消息的反应数量';
     refresh.disabled = !!state.archiveReactionBusy || !!state.archiveBusy;
-    const content = el('div', 'archive-reaction-content');
-    content.append(el('strong', '', '反应数量'));
-    const values = el('span', 'archive-reaction-values'); values.setAttribute('aria-live', 'polite');
-    if (!Array.isArray(item.reaction_counts)) values.textContent = '尚未记录';
-    else if (!item.reaction_counts.length) values.textContent = '暂无反应';
-    else {
-      item.reaction_counts.forEach((reaction, index) => {
-        if (index) values.append(document.createTextNode(' · '));
-        const label = typeof reaction.emoji === 'string' && reaction.emoji
-          ? reaction.emoji : printable(reaction.label, '自定义表情');
-        values.append(document.createTextNode(`${label} ${printable(reaction.count, '—')}`));
-      });
-    }
-    content.append(values);
-    if (item.reaction_counts_checked_at) content.append(el('small', 'archive-reaction-updated', `读取于 ${formatTime(item.reaction_counts_checked_at)}`));
-    row.append(refresh, content);
+    row.append(values, refresh);
     return row;
   }
   async function refreshArchiveReactions(item) {
@@ -1109,14 +1104,10 @@
         const index = listing.archives.findIndex(entry => archiveKey(entry) === key);
         if (index >= 0) listing.archives[index] = { ...listing.archives[index], ...updated };
       }
-      if ($('detail-dialog').open && state.archiveDetailKey === key) archiveDetail(updated);
       toast('已读取并保存这条消息的最新反应数量。');
     } finally {
       state.archiveReactionBusy = null;
-      if ($('detail-dialog').open && state.archiveDetailKey === key) {
-        const latest = (state.data.archives?.archives || []).find(entry => archiveKey(entry) === key) || updated || item;
-        archiveDetail(latest);
-      }
+      if (state.page === 'archives') renderArchives();
     }
   }
   function archiveDetail(item) {
@@ -1126,8 +1117,7 @@
     definition(info, [['作者', item.author], ['归档目录', item.directory],
       ['来源频道/群组', item.source_chat_title || item.source_chat_id || '未记录'],
       ['消息链接', archiveMessageLink(item)], ['来源任务', item.job_id], ['作品序号', item.index]]);
-    $('detail-body').replaceChildren(info, archiveReactionRow(item),
-      el('p', 'detail-plot', printable(item.plot, '暂无简介')),
+    $('detail-body').replaceChildren(info, el('p', 'detail-plot', printable(item.plot, '暂无简介')),
       archiveDeleteControls(item), el('pre', 'detail-data', JSON.stringify(item, null, 2)));
     if (!$('detail-dialog').open) $('detail-dialog').showModal();
   }
