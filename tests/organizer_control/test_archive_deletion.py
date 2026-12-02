@@ -382,6 +382,7 @@ service.delete_archive(job_id, index, {'delete_files': True, 'expected_revision'
         (directory / 'manifest.json').write_text(json.dumps(item))
         job = self.persist({'items': [item]})
         entry = next(e for e in self.service.archives()['archives'] if e['job_id'] == job['id'])
+        self.assertEqual('emby', entry['plugin_id'])
         self.assertFalse(entry['deletable'])
         self.assertIsNone(entry['deletion_revision'])
         self.assertIn('兼容 manifest', entry['deletion_reason'])

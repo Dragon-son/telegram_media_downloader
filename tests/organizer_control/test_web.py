@@ -102,6 +102,24 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(201, response.status_code, response.get_json())
         return response.get_json()['plugin']
 
+    def test_archive_provider_assets_are_served_locally_before_the_host_app(self):
+        page = self.client.get('/')
+        self.assertEqual(200, page.status_code)
+        html = page.get_data(as_text=True)
+        registry = html.index('archive-card-registry.js')
+        provider = html.index('plugins/emby/archive-card.js')
+        app = html.index('/static/organizer/app.js')
+        self.assertLess(registry, provider)
+        self.assertLess(provider, app)
+        for path in (
+            '/static/organizer/archive-card-registry.js',
+            '/static/organizer/plugins/emby/archive-card.js',
+            '/static/organizer/plugins/emby/archive-card.css',
+        ):
+            response = self.client.get(path)
+            self.assertEqual(200, response.status_code, path)
+            self.assertNotIn(b'<html', response.data.lower())
+
     def test_jobs_message_grouping_happens_before_pagination_and_flat_contract_stays(self):
         # Two attempts for one message must remain together, including a failed
         # older attempt; pagination applies to groups, not individual rows.

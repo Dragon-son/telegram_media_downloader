@@ -429,6 +429,15 @@ class ManagementService:
                     continue
                 seen.add(item['directory'])
                 entry = {k: item.get(k, '') for k in ('title', 'author', 'plot', 'directory')}
+                # The rule/plugin owns presentation and item layout. Expose its
+                # stable owner and bounded provider metadata without exposing
+                # local file inventories or client-supplied paths.
+                plugin_id = result.get('plugin_id')
+                if not isinstance(plugin_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', plugin_id):
+                    # All pre-provider archive rows in this single-plugin
+                    # installation were produced by Emby.
+                    plugin_id = 'emby'
+                plugin_data = item.get('metadata', {})
                 source = result.get('source') if isinstance(result.get('source'), dict) else {}
                 job_source = job.get('source') if isinstance(job.get('source'), dict) else {}
                 message_source = {**job_source, **source}
@@ -437,6 +446,9 @@ class ManagementService:
                     source_chat_title = str(message_source.get('chat_id') or '')
                 entry.update(job_id=job['id'], index=index,
                              poster_url='/api/organizer/archives/{}/{}/poster'.format(job['id'], index),
+                             plugin_id=plugin_id,
+                             plugin_version=result.get('plugin_version'),
+                             plugin_data=self.safe(plugin_data),
                              source_chat_title=source_chat_title,
                              source_chat_id=message_source.get('chat_id'),
                              source_message_id=message_source.get('message_id'),

@@ -8,8 +8,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const root = path.resolve(__dirname, '../..');
 const script = fs.readFileSync(path.join(root, 'module/static/organizer/app.js'), 'utf8');
+const archiveRegistryScript = fs.readFileSync(path.join(root, 'module/static/organizer/archive-card-registry.js'), 'utf8');
+const embyArchiveCardScript = fs.readFileSync(path.join(root, 'module/static/organizer/plugins/emby/archive-card.js'), 'utf8');
 const html = fs.readFileSync(path.join(root, 'module/templates/organizer.html'), 'utf8');
 const css = fs.readFileSync(path.join(root, 'module/static/organizer/style.css'), 'utf8');
+const embyArchiveCardCss = fs.readFileSync(path.join(root, 'module/static/organizer/plugins/emby/archive-card.css'), 'utf8');
 const core = require(path.join(root, 'module/static/organizer/app.js'));
 const { JSDOM } = require('jsdom');
 const domTest = (name, fn) => test(name, fn);
@@ -24,12 +27,19 @@ test('local assets, seven real routes, tokens and no HTML injection sinks', () =
   assert.match(script, /credentials: 'same-origin'/);
   assert.match(script, /X-CSRF-Token/);
   assert.match(script, /visibilitychange/);
+  assert.match(html, /archive-card-registry\.js/);
+  assert.match(html, /plugins\/emby\/archive-card\.js/);
+  assert.match(html, /plugins\/emby\/archive-card\.css/);
   assert.match(html, /重启程序并应用设置/);
   assert.match(html, /只重启当前 Python 程序/);
   assert.doesNotMatch(html, /Compose 配置启用了容器自动重启|手动重启隔离实例/);
   assert.match(css, /var\(--border\)/);
-  assert.match(css, /\.archive-reaction-row/);
-  assert.match(css, /\.archive-reaction-refresh/);
+  assert.doesNotMatch(css, /\.archive-card\s*\{|\.archive-reaction-row/);
+  assert.match(embyArchiveCardCss, /\.emby-archive-card/);
+  assert.match(embyArchiveCardCss, /\.emby-archive-reaction-row/);
+  assert.match(embyArchiveCardCss, /\.archive-reaction-refresh/);
+  assert.match(embyArchiveCardScript, /registry\.register\('emby'/);
+  assert.doesNotMatch(embyArchiveCardScript, /\.innerHTML\s*=|insertAdjacentHTML|document\.write\s*\(/);
   assert.doesNotMatch(css, /#333\b/i);
   assert.match(css, /:focus-visible/);
   assert.match(css, /prefers-reduced-motion/);
@@ -122,7 +132,7 @@ function merge(target, patch) {
     } else target[key] = value;
   }
 }
-function fixture({ authenticated = true, setup = false, hash = '#overview', offline = false } = {}) {
+function fixture({ authenticated = true, setup = false, hash = '#overview', offline = false, archivePlugin = 'emby', archiveSchema = 1, registerArchiveProvider = null } = {}) {
   const dom = new JSDOM(html, { url: `https://fixture.invalid/${hash}`, runScripts: 'outside-only', pretendToBeVisual: true });
   const win = dom.window;
   const calls = [], polls = new Map(), errors = [], confirmMessages = [];
@@ -143,7 +153,7 @@ function fixture({ authenticated = true, setup = false, hash = '#overview', offl
     channels: [{ id: 'channel-stable', chat_id: -100123456, title: '<img src=x onerror=alert(1)>来源', enabled: true, listen: true, organizer: '', authors: [], output_dir: '', download_filter: '', media_types: [] }],
     plugins: [plugin], jobs: [{ id: 'job-stable', title: '<script>bad()</script>任务', status: 'failed', kind: 'message', error: '磁盘不可写', progress: 25, step: 'organizing', updated_at: '2026-01-01T00:00:00Z' }],
     events: [{ time: '2026-01-01T00:00:00Z', level: 'INFO', message: '<img src=x onerror=alert(1)>事件' }],
-    archives: [{ job_id: 'job-stable', index: 0, title: '<svg onload=alert(1)>标题', author: '<b>作者</b>', plot: '简介\n第二行', directory: '/fixture/library/work', poster_url: 'https://evil.invalid/poster.jpg' }],
+    archives: [{ job_id: 'job-stable', index: 0, plugin_id: archivePlugin, plugin_version: 3, plugin_data: { schema_version: archiveSchema, view_label: '插件数据卡片名', layout: { kind: 'wide' } }, title: '<svg onload=alert(1)>标题', author: '<b>作者</b>', plot: '简介\n第二行', directory: '/fixture/library/work', poster_url: 'https://evil.invalid/poster.jpg', source_chat_title: '测试来源', source_chat_id: -100123456, source_message_id: 42, source_message_url: 'https://t.me/source_channel/42', reaction_counts: [{ emoji: '👍', count: 4 }], reaction_counts_checked_at: '2026-12-02T05:00:00+00:00' }],
     settings: { api_id: 12345, api_hash: '********', save_path: '/fixture/downloads', max_download_task: 3, proxy: { enabled: true, hostname: 'localhost', password: '********' }, media_types: ['video', 'photo'], custom: { unknown: 5, nested_token: '********' } }, revision: 'rev-1',
     overrides: new Map(), jobGroups: null, messageGroups: null, downloads: [], cancelResponses: new Map(),
   };
@@ -218,6 +228,9 @@ function fixture({ authenticated = true, setup = false, hash = '#overview', offl
     else throw new Error(`unhandled fixture ${method} ${endpoint}`);
     return new Response(JSON.stringify(data), { status: responseStatus, headers: { 'Content-Type': 'application/json' } });
   };
+  win.eval(archiveRegistryScript);
+  win.eval(embyArchiveCardScript);
+  if (registerArchiveProvider) registerArchiveProvider(win);
   win.eval(script);
   const byId = id => win.document.getElementById(id);
   const input = (id, value) => { const node = byId(id); node.value = value; node.dispatchEvent(new win.Event('input', { bubbles: true })); };
@@ -268,6 +281,75 @@ domTest('actual list values render as inert text, poster sources are restricted,
     await f.route('events');
     assert.equal(f.byId('events-list').querySelector('img'), null);
     assert.match(f.byId('events-list').textContent, /<img src=x/);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('Emby owns archive card and detail rendering while shared actions remain injected', async () => {
+  const f = fixture({ hash: '#archives' });
+  try {
+    await waitFor(() => f.byId('archives-list').querySelector('.emby-archive-card'));
+    const card = f.byId('archives-list').querySelector('.emby-archive-card');
+    assert.equal(card.dataset.archiveProvider, 'emby');
+    assert.equal(card.querySelector('.archive-reaction-values').textContent, '👍 4');
+    const refresh = card.querySelector('[aria-label="刷新反应数量"]');
+    assert.ok(refresh);
+    assert.ok(refresh.parentElement.classList.contains('emby-archive-reaction-row'));
+    assert.equal(refresh.parentElement.nextElementSibling.classList.contains('archive-delete-controls'), true);
+    assert.equal(card.querySelector('img'), null, 'untrusted poster URL must not render');
+    const detailButton = [...card.querySelectorAll('button')].find(node => node.textContent.includes('作品详情'));
+    detailButton.click();
+    await waitFor(() => f.byId('detail-dialog').open);
+    assert.match(f.byId('detail-kicker').textContent, /Emby/);
+    assert.match(f.byId('detail-body').textContent, /来源频道\/群组/);
+    assert.match(f.byId('detail-body').textContent, /整理规则版本/);
+    assert.equal(f.byId('detail-body').querySelector('a').href, 'https://t.me/source_channel/42');
+    assert.equal(f.byId('detail-body').querySelector('svg[onload]'), null);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('a different archive provider can render its own structure and metadata', async () => {
+  const f = fixture({
+    hash: '#archives', archivePlugin: 'custom-view',
+    registerArchiveProvider(win) {
+      win.OrganizerArchiveCardPlugins.register('custom-view', {
+        renderCard(item, { ui, actions }) {
+          const card = ui.el('section', 'custom-provider-card');
+          card.append(
+            ui.el('h2', '', item.plugin_data.view_label),
+            ui.el('p', '', item.directory),
+            ui.button('打开自定义详情', null, () => actions.openDetail(item)),
+            actions.deleteControls(item),
+          );
+          return card;
+        },
+        renderDetail(item, { ui, actions }) {
+          return { kicker: '自定义视图', title: item.plugin_data.view_label,
+            nodes: [ui.el('p', '', item.plugin_data.layout.kind), actions.deleteControls(item)] };
+        },
+      });
+    },
+  });
+  try {
+    await waitFor(() => f.byId('archives-list').querySelector('.custom-provider-card'));
+    assert.match(f.byId('archives-list').textContent, /插件数据卡片名/);
+    assert.match(f.byId('archives-list').textContent, /fixture\/library\/work/);
+    f.byId('archives-list').querySelector('.custom-provider-card button').click();
+    await waitFor(() => f.byId('detail-dialog').open);
+    assert.equal(f.byId('detail-kicker').textContent, '自定义视图');
+    assert.match(f.byId('detail-body').textContent, /wide/);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('an Emby renderer fails closed on an unsupported saved card schema', async () => {
+  const f = fixture({ hash: '#archives', archiveSchema: 99 });
+  try {
+    await waitFor(() => f.byId('archives-list').querySelector('.archive-provider-fallback'));
+    assert.equal(f.byId('archives-list').querySelector('.emby-archive-card'), null);
+    assert.match(f.byId('archives-list').textContent, /无法显示此记录/);
+    assert.ok(f.byId('archives-list').querySelector('.archive-delete'));
     assert.deepEqual(f.errors, []);
   } finally { f.dom.window.close(); }
 });

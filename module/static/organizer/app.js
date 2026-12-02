@@ -951,6 +951,55 @@
       await loadResource('jobs', { strict: true }); toast(`已重新提交任务 ${id}。`);
     } finally { state.retryPending.delete(key); renderJobs(); }
   }
+  function archiveProviderId(item) {
+    return typeof item.plugin_id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(item.plugin_id)
+      ? item.plugin_id : 'emby';
+  }
+  function archiveCardContext() {
+    const ui = Object.freeze({
+      el, button, icon, text: printable,
+      safePosterURL: value => safePosterURL(value, location.origin),
+      safeTelegramURL,
+      definition: items => { const target = el('div'); definition(target, items); return target; },
+    });
+    const actions = Object.freeze({
+      openDetail: archiveDetail,
+      deleteControls: archiveDeleteControls,
+      reactionRefreshButton: item => {
+        const refresh = button('', 'refresh', node => run(node, () => refreshArchiveReactions(item)), 'icon-button archive-reaction-refresh');
+        refresh.setAttribute('aria-label', '刷新反应数量');
+        refresh.title = '重新读取这条 Telegram 消息的反应数量';
+        refresh.disabled = !!state.archiveReactionBusy || !!state.archiveBusy;
+        return refresh;
+      },
+    });
+    return { ui, actions };
+  }
+  function archiveProviderFallback(item, pluginId, detail = false) {
+    const message = `「${pluginId}」插件的归档界面无法显示此记录；归档记录仍保留。`;
+    if (detail) {
+      setText('detail-kicker', `归档插件 · ${pluginId}`);
+      setText('detail-title', printable(item.title));
+      $('detail-body').replaceChildren(
+        el('p', 'field-help', message), archiveDeleteControls(item),
+        el('pre', 'detail-data', JSON.stringify(item, null, 2)),
+      );
+      return;
+    }
+    const card = el('article', 'archive-provider-fallback');
+    card.append(el('h3', '', printable(item.title, '未命名作品')), el('p', 'field-help', message), archiveDeleteControls(item));
+    return card;
+  }
+  function renderArchiveCard(item) {
+    const pluginId = archiveProviderId(item);
+    const renderer = window.OrganizerArchiveCardPlugins?.get(pluginId);
+    if (!renderer) return archiveProviderFallback(item, pluginId);
+    try {
+      const node = renderer.renderCard(item, archiveCardContext());
+      if (!(node instanceof Node) || node.nodeType !== 1) throw new Error('Archive renderer must return one element');
+      return node;
+    } catch (_) { return archiveProviderFallback(item, pluginId); }
+  }
   function renderArchives() {
     const target = $('archives-list');
     if (!resourceReady('archives', target)) { $('archives-pagination').replaceChildren(); return; }
@@ -959,18 +1008,7 @@
     const items = body.archives.filter(item => `${printable(item.title, '')} ${printable(item.author, '')}`.toLocaleLowerCase().includes(query));
     setText('archive-summary', `共 ${body.total} 部作品${query ? ` · 当前页匹配 ${items.length} 部` : ''}`);
     if (!items.length) empty(target, query ? '当前页没有匹配的作品' : '作品库还是空的', query ? '请尝试其他关键词或切换页面。' : '启用整理插件后，完整发布的作品将出现在这里；普通下载文件不会被当作归档作品。', 'archive');
-    else target.replaceChildren(...items.map(item => {
-      const card = el('article', 'archive-card');
-      const poster = button('', null, () => archiveDetail(item), 'poster-button'); poster.setAttribute('aria-label', `查看作品：${printable(item.title)}`);
-      const fallback = () => { const node = el('span', 'poster-placeholder'); node.append(icon('image'), el('span', '', '暂无可用封面')); poster.replaceChildren(node); };
-      const url = safePosterURL(item.poster_url, location.origin);
-      if (url) { const image = el('img'); image.src = url; image.alt = `${printable(item.title)}的封面`; image.loading = 'lazy'; image.decoding = 'async'; image.addEventListener('error', fallback, { once: true }); poster.append(image); }
-      else fallback();
-      const copy = el('div', 'archive-copy'); copy.append(el('h3', '', printable(item.title, '未命名作品')), el('p', 'archive-author', printable(item.author, '未报告作者')));
-      if (item.plot) copy.append(el('p', 'archive-plot', item.plot));
-      copy.append(button('作品详情 →', null, () => archiveDetail(item), 'text-link'));
-      copy.append(archiveReactionRow(item), archiveDeleteControls(item)); card.append(poster, copy); return card;
-    }));
+    else target.replaceChildren(...items.map(renderArchiveCard));
     renderPagination($('archives-pagination'), body.total, state.archiveOffset, body.archives.length, ARCHIVE_SIZE, offset => { state.archiveOffset = offset; void loadResource('archives'); });
     if (state.archiveBusy) $('archives-pagination').querySelectorAll('button').forEach(node => { node.disabled = true; });
   }
@@ -1053,30 +1091,6 @@
     setText('detail-kicker', kicker); setText('detail-title', printable(title));
     const pre = el('pre', 'detail-data', JSON.stringify(value, null, 2)); $('detail-body').replaceChildren(pre); $('detail-dialog').showModal();
   }
-  function archiveMessageLink(item) {
-    const url = safeTelegramURL(item.source_message_url);
-    if (!url) return el('span', 'muted', '暂无可用的消息链接');
-    const link = el('a', 'text-link', '打开 Telegram 原消息 ↗');
-    link.href = url; link.target = '_blank'; link.rel = 'noopener noreferrer';
-    return link;
-  }
-  function archiveReactionRow(item) {
-    const row = el('div', 'archive-reaction-row');
-    const values = el('span', 'archive-reaction-values'); values.setAttribute('aria-live', 'polite');
-    const counts = (Array.isArray(item.reaction_counts) ? item.reaction_counts : [])
-      .filter(reaction => isObject(reaction) && Number.isSafeInteger(reaction.count) && reaction.count >= 0)
-      .map(reaction => {
-        const label = typeof reaction.emoji === 'string' && reaction.emoji
-          ? reaction.emoji : (typeof reaction.label === 'string' && reaction.label ? reaction.label : '');
-        return label ? `${label} ${reaction.count}` : '';
-      }).filter(Boolean);
-    values.textContent = counts.join(' · ');
-    const refresh = button('', 'refresh', node => run(node, () => refreshArchiveReactions(item)), 'icon-button archive-reaction-refresh');
-    refresh.setAttribute('aria-label', '刷新反应数量'); refresh.title = '重新读取这条 Telegram 消息的反应数量';
-    refresh.disabled = !!state.archiveReactionBusy || !!state.archiveBusy;
-    row.append(values, refresh);
-    return row;
-  }
   async function refreshArchiveReactions(item) {
     if (state.archiveReactionBusy || state.archiveBusy) return;
     const key = archiveKey(item);
@@ -1112,13 +1126,18 @@
   }
   function archiveDetail(item) {
     state.archiveDetailKey = archiveKey(item);
-    setText('detail-kicker', '归档作品'); setText('detail-title', printable(item.title));
-    const info = el('div');
-    definition(info, [['作者', item.author], ['归档目录', item.directory],
-      ['来源频道/群组', item.source_chat_title || item.source_chat_id || '未记录'],
-      ['消息链接', archiveMessageLink(item)], ['来源任务', item.job_id], ['作品序号', item.index]]);
-    $('detail-body').replaceChildren(info, el('p', 'detail-plot', printable(item.plot, '暂无简介')),
-      archiveDeleteControls(item), el('pre', 'detail-data', JSON.stringify(item, null, 2)));
+    const pluginId = archiveProviderId(item);
+    const renderer = window.OrganizerArchiveCardPlugins?.get(pluginId);
+    let view = null;
+    try { if (renderer) view = renderer.renderDetail(item, archiveCardContext()); } catch (_) { view = null; }
+    if (!view || typeof view.kicker !== 'string' || !Array.isArray(view.nodes)
+        || view.nodes.some(node => !(node instanceof Node) || node.nodeType !== 1)) {
+      archiveProviderFallback(item, pluginId, true);
+    } else {
+      setText('detail-kicker', view.kicker);
+      setText('detail-title', printable(view.title, item.title));
+      $('detail-body').replaceChildren(...view.nodes);
+    }
     if (!$('detail-dialog').open) $('detail-dialog').showModal();
   }
 

@@ -1,11 +1,13 @@
 """Offline archive provenance and reaction-refresh acceptance tests."""
 import asyncio
-from datetime import datetime
-from pathlib import Path
+import json
 import tempfile
 import threading
 import unittest
+from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from organizer import OrganizerEngine
 from organizer_control import ConfigStore, JobStore
@@ -24,6 +26,7 @@ def plan(message, parsed, options):
         "key": "fixture-work",
         "title": parsed["metadata"]["title"],
         "directory": "Test Library/" + parsed["metadata"]["title"],
+        "metadata": {"view_label": "Fixture-owned data", "layout": {"kind": "poster"}},
         "files": [
             {"path": "poster.jpg", "text": "fixture-poster", "role": "poster"},
             {"path": "description.txt", "text": message["caption"], "role": "text"},
@@ -67,12 +70,32 @@ class ArchiveReactionTests(unittest.TestCase):
         listing = self.service.archives()
         self.assertEqual(1, listing["total"])
         item = listing["archives"][0]
+        self.assertEqual("fixture", item["plugin_id"])
+        self.assertEqual(1, item["plugin_version"])
+        self.assertEqual({"view_label": "Fixture-owned data", "layout": {"kind": "poster"}}, item["plugin_data"])
         self.assertEqual("来源频道", item["source_chat_title"])
         self.assertEqual(-1001234567890, item["source_chat_id"])
         self.assertEqual(42, item["source_message_id"])
         self.assertEqual("https://t.me/source_channel/42", item["source_message_url"])
         self.assertEqual([{"emoji": "👍", "count": 4}], item["reaction_counts"])
         self.assertEqual("2026-12-02T05:00:00+00:00", item["reaction_counts_checked_at"])
+
+    def test_pre_provider_legacy_archive_uses_emby_renderer_without_rewriting_history(self):
+        directory = self.output / "legacy-work"
+        directory.mkdir()
+        poster = directory / "poster.jpg"
+        poster.write_bytes(b"legacy-poster")
+        item = {"title": "旧归档", "author": "旧作者", "plot": "旧简介",
+                "directory": str(directory), "poster": str(poster)}
+        (directory / "manifest.json").write_text(json.dumps(item), encoding="utf-8")
+        old_job = {"id": "legacy-job", "status": "completed", "snapshot": {"output_dir": str(self.output)},
+                   "result": {"items": [item]}}
+        with mock.patch.object(self.service, "_all_jobs", return_value=[old_job]):
+            listing = self.service.archives()
+        self.assertEqual(1, listing["total"])
+        self.assertEqual("emby", listing["archives"][0]["plugin_id"])
+        self.assertEqual({}, listing["archives"][0]["plugin_data"])
+        self.assertNotIn("plugin_id", old_job["result"])
 
     def test_refresh_uses_existing_event_loop_and_persists_readback(self):
         requested = []
