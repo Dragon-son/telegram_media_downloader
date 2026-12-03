@@ -3,7 +3,7 @@ import re
 from datetime import datetime
 from urllib.parse import urlsplit, urlunsplit
 from organizer_control.archives import archive_item
-from organizer_control.errors import NotFoundError, UnavailableError, ValidationError
+from organizer_control.errors import ConflictError, NotFoundError, UnavailableError, ValidationError
 
 
 def _source_message_link(source):
@@ -24,7 +24,7 @@ def _source_message_link(source):
     return None
 
 
-def _validated_source(service, job_id, index):
+def _validated_source(service, job_id, index, expected_source=None):
     job = service.jobs.get(job_id)
     result = job.get('result') or {}
     items = result.get('items') if isinstance(result, dict) else None
@@ -32,7 +32,7 @@ def _validated_source(service, job_id, index):
             or type(index) is not int or not 0 <= index < len(items)
             or not isinstance(items[index], dict) or items[index].get('archive_deleted')):
         raise NotFoundError('归档作品不存在或已删除')
-    _item, _root, _record = archive_item(job, index, service.config.read())
+
     result_source = result.get('source') if isinstance(result.get('source'), dict) else {}
     job_source = job.get('source') if isinstance(job.get('source'), dict) else {}
     source = {**job_source, **result_source}
@@ -43,6 +43,9 @@ def _validated_source(service, job_id, index):
     chat_id, message_id = int(str(raw_chat_id)), int(str(raw_message_id))
     if chat_id == 0 or message_id <= 0:
         raise UnavailableError('归档缺少可验证的 Telegram 来源消息身份')
+    if expected_source is not None and expected_source != (chat_id, message_id):
+        raise ConflictError('读取期间归档来源已变化，未更新反应数量')
+    _item, _root, _record = archive_item(job, index, service.config.read())
     return job, source, chat_id, message_id
 
 
@@ -55,9 +58,16 @@ def refresh_reactions(service, job_id, index):
     if not callable(callback):
         raise UnavailableError('Telegram 运行时未连接，暂时无法刷新反应数量')
     value = callback(job_id, index)
+    return persist_reactions(service, job_id, index, value, expected_source=(chat_id, message_id))
+
+
+def persist_reactions(service, job_id, index, value, expected_source=None):
+    """The same guarded write/readback applies to single and collection actions."""
+    job, source, chat_id, message_id = _validated_source(service, job_id, index, expected_source)
     if not isinstance(value, dict):
         raise UnavailableError('Telegram 运行时返回了无效的反应数据')
-    if value.get('chat_id') != chat_id or value.get('message_id') != message_id:
+    if (type(value.get('chat_id')) is not int or type(value.get('message_id')) is not int
+            or value['chat_id'] != chat_id or value['message_id'] != message_id):
         raise UnavailableError('Telegram 返回的来源消息与归档记录不一致')
     counts = value.get('reaction_counts')
     if not isinstance(counts, list) or len(counts) > 100:
@@ -84,6 +94,8 @@ def refresh_reactions(service, job_id, index):
             chat_title = str(chat_id)
     updates = {'reaction_counts': counts, 'reaction_counts_checked_at': checked_at,
                'chat_title': chat_title}
+    if value.get('chat_type') in ('channel', 'group', 'private', 'bot'):
+        updates['chat_type'] = value['chat_type']
     source_url = _source_message_link(value)
     if source_url:
         updates['source_url'] = source_url

@@ -2,7 +2,7 @@
   "id": "emby",
   "name": "Emby",
   "author_help": "留空接受所有可识别作者的作品；无法识别作者的消息仍会跳过。填写白名单后只接受精确匹配的作者。",
-  "package_version": "1.0.0",
+  "package_version": "1.1.0",
   "api_version": 1,
   "schema_version": 1,
   "backend": "provider.py",
@@ -12,6 +12,17 @@
     "styles": ["archive-card/archive-card.css"]
   },
   "capabilities": ["archive_card", "rule_editor", "channel_options", "project_archive", "archive_actions"],
+  "archive_query": {
+    "search_fields": [{"id": "rating", "label": "Emby 评级", "type": "text"}],
+    "sorts": [{"id": "total_reactions", "label": "作品总反应数量", "type": "number"}],
+    "filters": [
+      {"id": "total_reactions", "label": "总反应数量范围", "type": "number"},
+      {"id": "reaction_state", "label": "反应数据状态", "type": "select", "options": [
+        {"value": "known", "label": "已获取"}, {"value": "unknown", "label": "未获取"}
+      ]}
+    ],
+    "actions": [{"id": "refresh_reactions", "label": "刷新全部归档作品反应数量", "description": "更新通过本插件及其关联规则归档的全部作品；不受当前筛选和分页限制，不下载或重新整理文件。"}]
+  },
   "channel_fields": [
     {
       "key": "rating",

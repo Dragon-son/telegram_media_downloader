@@ -65,7 +65,7 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       const emptyCard = [...f.byId('archives-list').querySelectorAll('.archive-card')]
         .find(card => card.querySelector('h3')?.textContent === '作品 1');
       const emptyRow = emptyCard.querySelector('.archive-reaction-row');
-      assert.equal(emptyRow.querySelector('.archive-reaction-values').textContent, '');
+      assert.equal(emptyRow.querySelector('.archive-reaction-values').textContent, '反应未获取');
       assert.doesNotMatch(emptyRow.textContent, /暂无|尚未记录|反应数量/);
       assert.equal(emptyRow.lastElementChild.getAttribute('aria-label'), '刷新反应数量');
       const beforeGets = f.calls.filter(call => call.endpoint === '/archives' && call.method === 'GET').length;
@@ -95,8 +95,12 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       [...f.byId('archives-list').querySelectorAll('button')].find(node => node.textContent.includes('作品详情')).click();
       const details = f.byId('detail-body');
       const definitionRows = [...details.querySelectorAll('.definition-row')];
-      assert.match(definitionRows[2].textContent, /来源频道\/群组.*归档来源群组/);
-      const link = definitionRows[3].querySelector('a');
+      const sourceRow = definitionRows.find(node => node.textContent.startsWith('来源频道/群组'));
+      assert.ok(sourceRow, 'source field remains present after adding query metadata');
+      assert.match(sourceRow.textContent, /来源频道\/群组.*归档来源群组/);
+      const messageRow = definitionRows.find(node => node.textContent.startsWith('消息链接'));
+      assert.ok(messageRow, 'original-message field remains present');
+      const link = messageRow.querySelector('a');
       assert.equal(link.href, 'https://t.me/source_group/42');
       assert.equal(link.target, '_blank'); assert.match(link.rel, /noopener/); assert.match(link.rel, /noreferrer/);
       assert.equal(details.querySelector('.archive-reaction-row'), null);
@@ -137,7 +141,8 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       f.server.overrides.set(`DELETE ${deleteEndpoint(0)}`, async () => {
         await new Promise(resolve => { releaseDelete = resolve; });
         f.server.archives = f.server.archives.filter(item => item.index !== 0);
-        f.server.overrides.set('GET /archives', async () => { await new Promise(resolve => { releaseCheck = resolve; }); return response({ archives: f.server.archives, total: 1 }); });
+        const checkGate = new Promise(resolve => { releaseCheck = resolve; });
+        f.server.overrides.set('GET /archives', async () => { await checkGate; return response({ archives: f.server.archives, total: 1 }); });
         return response({ deleted: true });
       });
       const staleButton = deleteButtons(f)[0]; staleButton.click(); await waitFor(() => !!releaseDelete);

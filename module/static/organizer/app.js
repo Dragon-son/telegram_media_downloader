@@ -64,6 +64,9 @@
     channelPluginOptions: {}, channelSourceRecord: {}, channelOptionsOwner: '', channelSingleDrafts: new Map(),
     channelRules: [], channelRuleDrafts: new Map(), channelRoutingMode: 'single', channelHasMultiDraft: false, channelPreviewEpoch: 0,
     packageSettings: null, packageEditor: null, packageEditorError: '', packageSettingsBusy: false,
+    archiveQuery: { q: '', search_field: 'all', sort: 'archived_at', direction: 'desc', source_types: [], source_ids: [], plugin_ids: [], rule_ids: [], plugin_filters: {} },
+    archiveOptions: null, archiveOptionsSerial: 0, archiveDebounce: null,
+    archiveTasks: [], archiveTaskSerial: 0, archiveCollectionBusy: false,
   };
   const packageAssetLoads = new Map();
 
@@ -403,7 +406,7 @@
   function resourcePath(key) {
     if (key === 'overviewJobs') return `/jobs?${new URLSearchParams({ status: '', limit: 5, offset: 0 })}`;
     if (key === 'jobs') return `/jobs?${new URLSearchParams({ group_by: 'message', status: state.jobStatus, limit: PAGE_SIZE, offset: state.jobOffset })}`;
-    if (key === 'archives') return `/archives?${new URLSearchParams({ limit: ARCHIVE_SIZE, offset: state.archiveOffset })}`;
+    if (key === 'archives') return `/archives?${archiveQueryParams(state.page === 'archives' ? state.archiveQuery : {}, ARCHIVE_SIZE, state.page === 'archives' ? state.archiveOffset : 0)}`;
     return `/${key}`;
   }
   function validateCollection(key, body) {
@@ -431,8 +434,13 @@
     state.pending[key] = true;
     if (!state.data[key]) renderResource(key);
     try {
-      const body = validateCollection(key, await api(resourcePath(key)));
+      let body = validateCollection(key, await api(resourcePath(key)));
       if (serial !== state.serial[key]) return null;
+      if (key === 'archives' && state.page === 'archives' && state.archiveOffset >= body.total && state.archiveOffset > 0) {
+        state.archiveOffset = body.total ? Math.floor((body.total - 1) / ARCHIVE_SIZE) * ARCHIVE_SIZE : 0;
+        body = validateCollection(key, await api(resourcePath(key)));
+        if (serial !== state.serial[key]) return null;
+      }
       state.data[key] = body;
       delete state.errors[key];
       return body;
@@ -496,6 +504,9 @@
   function expireSession() {
     state.authenticated = false; state.csrf = ''; state.sessionEpoch += 1;
     state.packageRequest += 1; state.packageLoad = null; state.packages = null; state.packageErrors.clear();
+    state.archiveOptionsSerial += 1; state.archiveTaskSerial += 1;
+    state.serial.archives = (state.serial.archives || 0) + 1;
+    clearTimeout(state.archiveDebounce); state.archiveOptions = null; state.archiveTasks = [];
     document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
     showAuth('会话已过期，请重新登录。此标签页的未保存草稿仍保留。');
   }
@@ -575,6 +586,7 @@
     if (!state.authenticated || state.page !== page) return;
     const resources = { overview: ['channels', 'downloads', 'overviewJobs', 'archives', 'events'], channels: ['channels', 'plugins'], downloads: ['downloads', 'jobs'], archives: ['archives'], plugins: ['plugins'], settings: [], events: ['events'] }[page];
     const work = resources.map(key => loadResource(key));
+    if (page === 'archives') work.push(loadArchiveOptions(), loadArchiveTasks());
     if (page === 'settings' && !state.settingsBusy && (!state.settings || explicit)) {
       if (!state.settingsDirty || window.confirm('重新读取会丢弃未保存的设置，是否继续？')) work.push(loadSettings());
     }
@@ -612,7 +624,7 @@
     const stats = [
       ['监听任务', channels ? channels.length : '—', channels ? `${channels.filter(channel => channel.enabled).length} 个已启用 · 实际监听以运行端为准` : '等待来源数据', 'radio'],
       ['处理任务', jobs ? jobs.total : '—', '包含已完成、排队与失败任务', 'layers'],
-      ['已归档作品', archives ? archives.total : '—', '仅统计完整发布的作品', 'archive'],
+      ['已归档作品', archives ? (archives.unfiltered_total ?? archives.total) : '—', '仅统计完整发布的作品', 'archive'],
       ['下载速度', downloads ? formatSpeed(downloads.download_speed) : '—', '来自原下载器的实时传输', 'download'],
     ];
     $('overview-stats').replaceChildren(...stats.map(([label, value, note, name]) => {
@@ -1328,20 +1340,201 @@
       return node;
     } catch (_) { return archiveProviderFallback(item, pluginId); }
   }
+  function archiveQueryParams(query = {}, limit = ARCHIVE_SIZE, offset = 0) {
+    const params = new URLSearchParams({ limit, offset });
+    for (const key of ['q', 'search_field', 'sort', 'direction']) if (query[key]) params.set(key, query[key]);
+    for (const key of ['source_types', 'source_ids', 'plugin_ids', 'rule_ids']) for (const value of query[key] || []) params.append(key, value);
+    if (Object.keys(query.plugin_filters || {}).length) params.set('plugin_filters', JSON.stringify(query.plugin_filters));
+    return params;
+  }
+  function archiveHasConditions() {
+    const query = state.archiveQuery;
+    return !!query.q.trim() || ['source_types', 'source_ids', 'plugin_ids', 'rule_ids'].some(key => query[key].length) || Object.keys(query.plugin_filters).length > 0;
+  }
+  function changeArchiveQuery(debounce = false) {
+    clearTimeout(state.archiveDebounce);
+    state.archiveOffset = 0;
+    state.serial.archives = (state.serial.archives || 0) + 1;
+    state.data.archives = null; state.pending.archives = true; delete state.errors.archives;
+    renderArchiveConditionChips(); renderArchives();
+    state.archiveDebounce = setTimeout(() => { if (state.authenticated && state.page === 'archives') void loadResource('archives'); }, debounce ? 250 : 0);
+  }
+  function archiveOptionLabel(spec) { return spec.plugin_name ? `${spec.plugin_name} · ${spec.label}` : spec.label; }
+  async function loadArchiveOptions() {
+    const serial = ++state.archiveOptionsSerial, epoch = state.sessionEpoch;
+    try {
+      const body = await api('/archive-options');
+      for (const key of ['source_types', 'sources', 'plugins', 'rules', 'search_fields', 'sorts', 'filters', 'actions']) {
+        if (!Array.isArray(body[key]) || body[key].some(value => !isObject(value) || typeof value.id !== 'string' || typeof value.label !== 'string')) throw new Error('归档查询选项格式无效');
+      }
+      if (serial !== state.archiveOptionsSerial || epoch !== state.sessionEpoch) return;
+      const changed = !deepEqual(state.archiveOptions, body);
+      state.archiveOptions = body;
+      if (changed) renderArchiveQueryControls();
+      const warnings = (body.unavailable || []).map(item => `${item.plugin_id}：${item.message}`);
+      setText('archive-options-error', warnings.join('；')); $('archive-options-error').hidden = warnings.length === 0;
+    } catch (error) {
+      if (serial !== state.archiveOptionsSerial || epoch !== state.sessionEpoch) return;
+      setText('archive-options-error', `插件/筛选选项读取失败：${error.message}；基础搜索与排序仍可使用，可通过页面刷新重试。`);
+      $('archive-options-error').hidden = false;
+    }
+  }
+  function renderArchiveQueryControls() {
+    const caps = state.archiveOptions;
+    for (const [id, key, list] of [['archive-search-field', 'search_field', caps?.search_fields], ['archive-sort', 'sort', caps?.sorts]]) {
+      if (list) {
+        $(id).replaceChildren(...list.map(spec => { const node = el('option', '', archiveOptionLabel(spec)); node.value = spec.id; return node; }));
+        if (![...$(id).options].some(node => node.value === state.archiveQuery[key])) {
+          const missing = el('option', '', `不可用：${state.archiveQuery[key]}（可重置）`); missing.value = state.archiveQuery[key]; $(id).append(missing);
+        }
+      }
+      $(id).value = state.archiveQuery[key];
+    }
+    $('archive-direction').value = state.archiveQuery.direction;
+    const groups = [];
+    if (caps) {
+      for (const [key, label, rows] of [['source_types', '来源类型', caps.source_types], ['source_ids', '具体来源', caps.sources], ['plugin_ids', '归档插件包', caps.plugins], ['rule_ids', '归档规则', caps.rules]]) {
+        const group = el('fieldset', 'archive-filter-group'); group.append(el('legend', '', label));
+        const choices = el('div', 'archive-filter-choices');
+        for (const row of rows) {
+          const line = el('label', 'archive-filter-choice'), input = el('input'); input.type = 'checkbox'; input.value = row.id; input.dataset.filter = key;
+          input.checked = state.archiveQuery[key].includes(row.id);
+          input.addEventListener('change', () => {
+            state.archiveQuery[key] = input.checked ? [...state.archiveQuery[key], row.id] : state.archiveQuery[key].filter(value => value !== row.id);
+            changeArchiveQuery();
+          });
+          const owner = row.plugin_id && caps.plugins.find(value => value.id === row.plugin_id);
+          line.append(input, el('span', '', `${owner ? `${owner.label} / ` : ''}${row.label}${key === 'source_ids' || key === 'rule_ids' ? ` (${row.id})` : ''}`)); choices.append(line);
+        }
+        if (!rows.length) choices.append(el('p', 'field-help', '暂无本地选项'));
+        group.append(choices); groups.push(group);
+      }
+      for (const spec of caps.filters) {
+        const group = el('fieldset', 'archive-filter-group'); group.append(el('legend', '', archiveOptionLabel(spec)));
+        const current = state.archiveQuery.plugin_filters[spec.id];
+        const setValue = value => { if (value === undefined) delete state.archiveQuery.plugin_filters[spec.id]; else state.archiveQuery.plugin_filters[spec.id] = value; changeArchiveQuery(); };
+        if (spec.type === 'number') {
+          const inputs = {};
+          for (const [key, title] of [['min', '最小值'], ['max', '最大值']]) {
+            const label = el('label', 'archive-query-field', title), input = el('input'); input.type = 'number'; input.step = 'any'; input.dataset.pluginFilter = spec.id; input.dataset.bound = key;
+            input.value = current?.[key] ?? ''; inputs[key] = input; label.append(input); group.append(label);
+            input.addEventListener('change', () => {
+              const value = {}; for (const bound of ['min', 'max']) if (inputs[bound].value !== '') value[bound] = Number(inputs[bound].value);
+              setValue(Object.keys(value).length ? value : undefined);
+            });
+          }
+        } else if (spec.type === 'select') {
+          for (const choice of spec.options || []) {
+            const label = el('label', 'archive-filter-choice'), input = el('input'); input.type = 'checkbox'; input.value = choice.value; input.dataset.pluginFilter = spec.id; input.checked = (current || []).includes(choice.value);
+            input.addEventListener('change', () => { const old = state.archiveQuery.plugin_filters[spec.id] || []; const value = input.checked ? [...old, choice.value] : old.filter(x => x !== choice.value); setValue(value.length ? value : undefined); });
+            label.append(input, el('span', '', choice.label)); group.append(label);
+          }
+        } else {
+          const label = el('label', 'archive-query-field', spec.type === 'boolean' ? '是否匹配' : '包含文字');
+          const input = el(spec.type === 'boolean' ? 'select' : 'input'); input.dataset.pluginFilter = spec.id;
+          if (spec.type === 'boolean') for (const [value, title] of [['', '不限'], ['true', '是'], ['false', '否']]) { const option = el('option', '', title); option.value = value; input.append(option); }
+          else { input.type = 'text'; input.maxLength = 512; }
+          input.value = current === undefined ? '' : String(current);
+          input.addEventListener('change', () => setValue(input.value === '' ? undefined : spec.type === 'boolean' ? input.value === 'true' : input.value));
+          label.append(input); group.append(label);
+        }
+        groups.push(group);
+      }
+    }
+    $('archive-filters').replaceChildren(...groups);
+    renderArchiveConditionChips(); renderArchiveFunctions();
+  }
+  function renderArchiveConditionChips() {
+    const chips = [], query = state.archiveQuery, caps = state.archiveOptions;
+    const add = (label, remove) => { const node = button(`${label} ×`, null, () => { remove(); renderArchiveQueryControls(); changeArchiveQuery(); }, 'button small archive-condition-chip'); node.setAttribute('aria-label', `移除条件：${label}`); chips.push(node); };
+    if (query.q.trim()) add(`搜索：${query.q}`, () => { query.q = ''; $('archive-search').value = ''; });
+    for (const [key, list] of [['source_types', caps?.source_types], ['source_ids', caps?.sources], ['plugin_ids', caps?.plugins], ['rule_ids', caps?.rules]]) for (const value of query[key]) add((list || []).find(row => row.id === value)?.label || value, () => { query[key] = query[key].filter(item => item !== value); });
+    for (const [key, value] of Object.entries(query.plugin_filters)) add(`${caps?.filters.find(spec => spec.id === key)?.label || key}：${JSON.stringify(value)}`, () => { delete query.plugin_filters[key]; });
+    $('archive-condition-chips').replaceChildren(...chips);
+  }
+  function archiveTaskActive(task) { return ['queued', 'running', 'waiting_rate_limit'].includes(task.status); }
+  function validateArchiveTask(task, identifier) {
+    if (!isObject(task) || !/^[0-9a-f]{32}$/.test(task.id) || (identifier && task.id !== identifier) || !validPackageId(task.plugin_id) || typeof task.action !== 'string'
+        || task.scope !== 'plugin_all' || !['queued', 'running', 'waiting_rate_limit', 'completed', 'partial', 'failed', 'cancelled', 'interrupted'].includes(task.status)
+        || ['total', 'processed', 'succeeded', 'failed', 'unavailable'].some(key => !Number.isInteger(task[key]) || task[key] < 0)
+        || task.processed > task.total || task.succeeded + task.failed + task.unavailable !== task.processed) throw new Error('插件任务读回身份或进度不一致，结果未确认');
+    return task;
+  }
+  function renderArchiveFunctions() {
+    const menu = $('archive-function-menu'), actions = state.archiveOptions?.actions || [];
+    menu.replaceChildren();
+    for (const spec of actions) {
+      const node = button(archiveOptionLabel(spec), 'refresh', node => run(node, () => startArchiveCollectionAction(spec)), 'button archive-collection-action');
+      node.dataset.action = spec.id; node.title = spec.description || '';
+      node.disabled = state.archiveCollectionBusy || state.archiveTasks.some(archiveTaskActive) || !!state.archiveBusy || !!state.archiveActionBusy;
+      menu.append(node);
+    }
+    if (!actions.length) menu.append(el('p', 'field-help', '当前没有可用的插件功能'));
+  }
+  function renderArchiveTasks(error = '') {
+    const target = $('archive-action-progress'); target.replaceChildren();
+    if (error) { const message = el('p', 'error-reason', `插件任务状态读取失败：${error}；不能据此判断操作已完成。`); message.setAttribute('role', 'alert'); target.append(message); }
+    for (const task of state.archiveTasks.slice(0, 5)) {
+      const panel = el('section', 'archive-action-task'); panel.dataset.taskId = task.id;
+      const title = state.archiveOptions?.actions.find(spec => spec.id === `${task.plugin_id}:${task.action}`)?.label || task.action;
+      panel.append(el('h3', '', `${task.plugin_id} · ${title}`), el('p', '', `${task.message || task.status} · ${task.processed}/${task.total} · 成功 ${task.succeeded} / 失败 ${task.failed} / 不可用 ${task.unavailable}`));
+      const progress = el('progress'); progress.max = Math.max(1, task.total); progress.value = task.processed; progress.setAttribute('aria-label', `${title}处理进度`); panel.append(progress);
+      if (task.retry_at) panel.append(el('p', 'field-help', `限流后重试时间：${formatTime(task.retry_at)}`));
+      if (archiveTaskActive(task)) panel.append(button(task.cancel_requested ? '正在请求取消…' : '取消此任务', null, node => run(node, () => cancelArchiveCollectionAction(task)), 'button small'));
+      if (Array.isArray(task.errors) && task.errors.length) { const details = el('details'); details.append(el('summary', '', `未更新作品（展示前 ${task.errors.length} 项）`)); for (const item of task.errors) details.append(el('p', 'field-help', `${item.archive_id} · ${item.error}`)); panel.append(details); }
+      target.append(panel);
+    }
+    renderArchiveFunctions();
+  }
+  async function loadArchiveTasks() {
+    const serial = ++state.archiveTaskSerial, epoch = state.sessionEpoch;
+    try {
+      const body = await api('/archive-actions');
+      if (!Array.isArray(body.tasks)) throw new Error('插件任务列表格式无效');
+      const tasks = body.tasks.map(task => validateArchiveTask(task));
+      if (serial !== state.archiveTaskSerial || epoch !== state.sessionEpoch) return;
+      const finished = tasks.some(task => !archiveTaskActive(task) && state.archiveTasks.some(old => old.id === task.id && archiveTaskActive(old)));
+      state.archiveTasks = tasks; renderArchiveTasks();
+      if (finished) await loadResource('archives', { strict: true });
+    } catch (error) { if (serial === state.archiveTaskSerial && epoch === state.sessionEpoch) renderArchiveTasks(error.message); }
+  }
+  async function startArchiveCollectionAction(spec) {
+    if (state.archiveCollectionBusy || state.archiveBusy || state.archiveActionBusy) return;
+    state.archiveCollectionBusy = true; renderArchiveFunctions();
+    let identifier = null;
+    try {
+      const preview = await api(`/archive-actions/preview?${new URLSearchParams({ plugin_id: spec.plugin_id, action: spec.local_id })}`);
+      if (preview.plugin_id !== spec.plugin_id || preview.action !== spec.local_id || preview.scope !== 'plugin_all' || !Number.isInteger(preview.total) || preview.total < 0 || !/^[0-9a-f]{64}$/.test(preview.expected_revision)) throw new Error('插件操作范围预览无效');
+      if (!window.confirm(`${archiveOptionLabel(spec)}？\n\n范围：该插件全部 ${preview.total} 件归档作品，包含其关联规则，不受当前筛选或分页限制。\n不会重新下载、重新整理或改动作品文件。`)) return;
+      const bytes = new Uint8Array(16); crypto.getRandomValues(bytes); identifier = [...bytes].map(value => value.toString(16).padStart(2, '0')).join('');
+      await api(`/plugin-packages/${encodeURIComponent(spec.plugin_id)}/archive-actions/${encodeURIComponent(spec.local_id)}`, { method: 'POST', body: { scope: 'plugin_all', confirm: true, expected_revision: preview.expected_revision, request_id: identifier }, expectedStatus: 202 });
+      const task = validateArchiveTask((await api(`/archive-actions/${identifier}`)).task, identifier);
+      if (task.plugin_id !== spec.plugin_id || task.action !== spec.local_id || task.total !== preview.total) throw new Error('插件任务范围读回不一致');
+      state.archiveTasks = [task, ...state.archiveTasks.filter(old => old.id !== task.id)]; renderArchiveTasks();
+      toast('插件任务已持久接受，执行结果以进度和归档读回为准。');
+      if (!archiveTaskActive(task)) await loadResource('archives', { strict: true });
+    } catch (error) {
+      await loadArchiveTasks();
+      throw new Error(`${error.message}${identifier ? `；任务 ID ${identifier}，提交结果未确认，请核对任务状态，不要重复提交。` : ''}`);
+    } finally { state.archiveCollectionBusy = false; renderArchiveFunctions(); }
+  }
+  async function cancelArchiveCollectionAction(task) {
+    await api(`/archive-actions/${task.id}/cancel`, { method: 'POST' });
+    const latest = validateArchiveTask((await api(`/archive-actions/${task.id}`)).task, task.id);
+    if (archiveTaskActive(latest) && latest.cancel_requested !== true) throw new Error('取消请求未能读回确认');
+    await loadArchiveTasks();
+  }
   function renderArchives() {
+    const blocked = !!state.archiveBusy || !!state.archiveActionBusy;
+    document.querySelectorAll('.archive-query-panel input, .archive-query-panel select, #archive-reset, .archive-condition-chip').forEach(node => { node.disabled = blocked; });
+    renderArchiveFunctions();
     const target = $('archives-list');
     if (!resourceReady('archives', target)) { $('archives-pagination').replaceChildren(); return; }
     const body = state.data.archives;
-    const query = $('archive-search').value.trim().toLocaleLowerCase();
-    const items = body.archives.filter(item => {
-      if (!query) return true;
-      const pluginId = archiveProviderId(item), renderer = pluginId && window.OrganizerArchiveCardPlugins?.get(pluginId);
-      let text = `${printable(item.plugin_id, '')} ${printable(packageFor(item.plugin_id)?.name, '')} ${printable(item.rule_id, '')} ${printable(item.rule_name, '')} ${printable(item.archive_id, '')}`;
-      try { if (renderer && typeof renderer.searchText === 'function') text += ` ${renderer.searchText(item) || ''}`; } catch (_) { /* Keep trusted package/rule identity searchable. */ }
-      return String(text).toLocaleLowerCase().includes(query);
-    });
-    setText('archive-summary', `共 ${body.total} 部作品${query ? ` · 当前页匹配 ${items.length} 部` : ''}`);
-    if (!items.length) empty(target, query ? '当前页没有匹配的作品' : '作品库还是空的', query ? '请尝试其他关键词或切换页面。' : '启用整理插件后，完整发布的作品将出现在这里；普通下载文件不会被当作归档作品。', 'archive');
+    const items = body.archives;
+    const active = archiveHasConditions();
+    setText('archive-summary', `共 ${body.total} 部作品${active ? '符合查询' : ''}${Number.isInteger(body.unfiltered_total) ? ` / 全部 ${body.unfiltered_total} 部` : ''}${state.pending.archives ? ' · 正在查询…' : ''}`);
+    if (!items.length) empty(target, active ? '没有匹配的作品' : '作品库还是空的', active ? '已查询全部归档，请移除部分条件或重置查询。' : '启用整理插件后，完整发布的作品将出现在这里；普通下载文件不会被当作归档作品。', 'archive');
     else target.replaceChildren(...items.map(renderArchiveCard));
     renderPagination($('archives-pagination'), body.total, state.archiveOffset, body.archives.length, ARCHIVE_SIZE, offset => { state.archiveOffset = offset; void loadResource('archives'); });
     if (state.archiveBusy || state.archiveActionBusy) $('archives-pagination').querySelectorAll('button').forEach(node => { node.disabled = true; });
@@ -1379,9 +1572,14 @@
     }
     return { records, total: total || 0 };
   }
-  function updateArchiveSnapshot(records, total) {
-    state.archiveOffset = total ? Math.min(state.archiveOffset, Math.floor((total - 1) / ARCHIVE_SIZE) * ARCHIVE_SIZE) : 0;
-    state.data.archives = { archives: records.slice(state.archiveOffset, state.archiveOffset + ARCHIVE_SIZE), total };
+  async function updateArchiveSnapshot(records, total) {
+    // Identity reconciliation is unfiltered; the visible list re-runs the active query.
+    let body = validateCollection('archives', await api(`/archives?${archiveQueryParams(state.archiveQuery, ARCHIVE_SIZE, state.archiveOffset)}`));
+    if (state.archiveOffset >= body.total && state.archiveOffset > 0) {
+      state.archiveOffset = body.total ? Math.floor((body.total - 1) / ARCHIVE_SIZE) * ARCHIVE_SIZE : 0;
+      body = validateCollection('archives', await api(`/archives?${archiveQueryParams(state.archiveQuery, ARCHIVE_SIZE, state.archiveOffset)}`));
+    }
+    state.data.archives = body;
     delete state.errors.archives;
   }
   async function reconcileArchiveDeletion(selected) {
@@ -1389,7 +1587,7 @@
     // when concurrent additions or removals shift the pagination boundary.
     const snapshot = await readAllArchiveRows();
     const present = snapshot.records.some(item => archiveKey(item) === archiveKey(selected));
-    updateArchiveSnapshot(snapshot.records, snapshot.total);
+    await updateArchiveSnapshot(snapshot.records, snapshot.total);
     return { present, records: snapshot.records };
   }
   async function deleteArchive(item) {
@@ -1447,7 +1645,7 @@
       const snapshot = await readAllArchiveRows();
       const latest = snapshot.records.find(entry => archiveKey(entry) === key);
       if (!latest) throw new Error('插件操作已返回，但完整归档列表未读到目标作品。');
-      updateArchiveSnapshot(snapshot.records, snapshot.total);
+      await updateArchiveSnapshot(snapshot.records, snapshot.total);
       if (!deepEqual(returned, latest)) throw new Error('插件操作返回值与归档列表读回不一致，未确认结果。');
       if ($('detail-dialog').open && state.archiveDetailKey === key) archiveDetail(latest);
       toast('插件操作已完成，并通过归档列表读回确认。');
@@ -2072,7 +2270,12 @@
       if (currentDownloadState() !== next) throw new Error('下载开关的读回状态不一致，请刷新确认。');
       toast(next === 'pause' ? '已暂停下载。' : '已允许继续下载。');
     }));
-    $('archive-search').addEventListener('input', renderArchives);
+    $('archive-search').addEventListener('input', () => { state.archiveQuery.q = $('archive-search').value; changeArchiveQuery(true); });
+    for (const [id, key] of [['archive-search-field', 'search_field'], ['archive-sort', 'sort'], ['archive-direction', 'direction']]) $(id).addEventListener('change', () => { state.archiveQuery[key] = $(id).value; changeArchiveQuery(); });
+    $('archive-reset').addEventListener('click', () => {
+      state.archiveQuery = { q: '', search_field: 'all', sort: 'archived_at', direction: 'desc', source_types: [], source_ids: [], plugin_ids: [], rule_ids: [], plugin_filters: {} };
+      $('archive-search').value = ''; renderArchiveQueryControls(); changeArchiveQuery();
+    });
     $('plugin-new').addEventListener('click', newPlugin);
     $('plugin-form').addEventListener('input', () => { updatePluginDirty(); $('plugin-validation').hidden = true; $('preview-result').hidden = true; });
     $('plugin-form').addEventListener('submit', event => { event.preventDefault(); void run($('plugin-save'), savePlugin, 'plugin-error'); });

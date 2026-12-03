@@ -98,7 +98,21 @@
 
         <section id="page-archives" data-view="archives" hidden aria-label="已归档作品">
           <div class="notice compact">删除仅针对所选的一项作品：删除服务端为该归档 ID 验证的记录及插件管理的本地作品；不影响同消息的其他作品、原下载缓存或 Telegram 消息。路径不存在或不安全的兼容记录仍保留展示。</div>
-          <div class="toolbar"><div class="search-field"><span data-icon="search"></span><input id="archive-search" type="search" placeholder="搜索当前页作品" aria-label="搜索当前页归档作品"></div><span id="archive-summary" class="muted"></span></div><div id="archives-list" class="archive-grid"></div><div id="archives-pagination" class="pagination"></div>
+          <div class="archive-query-panel">
+            <div class="archive-query-toolbar">
+              <label class="archive-query-field">搜索范围<select id="archive-search-field"><option value="all">全部可搜索信息</option></select></label>
+              <label class="archive-query-field archive-query-search">搜索全部归档<input id="archive-search" type="search" placeholder="标题、作者、编号、文件名…" maxlength="1024"></label>
+              <label class="archive-query-field">排序方式<select id="archive-sort"><option value="archived_at">归档时间</option><option value="media_size">媒体文件总大小</option></select></label>
+              <label class="archive-query-field">排序方向<select id="archive-direction"><option value="desc">从大到小 / 最新优先</option><option value="asc">从小到大 / 最早优先</option></select></label>
+              <details id="archive-functions" class="archive-functions"><summary class="button">插件功能</summary><div id="archive-function-menu" class="archive-function-menu"><p class="field-help">正在读取插件功能…</p></div></details>
+            </div>
+            <details id="archive-filter-panel"><summary>组合筛选</summary><p class="field-help">不同条件同时满足；同一条件多选时匹配任意一项。查询全部归档后再分页，未知大小或指标始终排在最后。</p><div id="archive-filters" class="archive-filter-grid"></div></details>
+            <div class="archive-query-footer"><div id="archive-condition-chips" class="archive-condition-chips" aria-label="已选查询条件"></div><button id="archive-reset" type="button" class="button small">重置查询</button></div>
+            <p id="archive-options-error" class="error-reason" role="alert" hidden></p>
+            <p id="archive-summary" class="muted" role="status" aria-live="polite"></p>
+          </div>
+          <div id="archive-action-progress" class="archive-action-progress" aria-label="插件功能任务" aria-live="polite"></div>
+          <div id="archives-list" class="archive-grid"></div><div id="archives-pagination" class="pagination"></div>
         </section>
 
         <section id="page-plugins" data-view="plugins" hidden aria-label="整理规则与插件设置">

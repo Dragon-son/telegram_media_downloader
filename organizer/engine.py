@@ -45,6 +45,10 @@ def _message(value):
         if field in value:
             clean[field] = _text(value[field], field)
     clean.setdefault("caption", "")
+    if "chat_type" in value:
+        if value["chat_type"] not in ("channel", "group", "private", "bot", "unknown"):
+            raise OrganizerError("Invalid chat_type")
+        clean["chat_type"] = value["chat_type"]
     if value.get("source_url"):
         try:
             url = urlsplit(_text(value["source_url"], "source_url", 4096))

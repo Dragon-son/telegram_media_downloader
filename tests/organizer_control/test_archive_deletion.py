@@ -130,10 +130,14 @@ class ArchiveDeletionServiceTests(unittest.TestCase):
         spec = self.spec(1)
         self.service.delete_archive(self.job['id'], 1, spec)
         self.persist(self.result)
-        self.assertEqual(self.service.archives(), {'archives': [], 'total': 0})
+        empty = {'archives': [], 'total': 0, 'unfiltered_total': 0, 'offset': 0,
+                 'query': {'q': '', 'search_field': 'all', 'sort': 'archived_at',
+                           'direction': 'desc', 'source_types': [], 'source_ids': [],
+                           'plugin_ids': [], 'rule_ids': [], 'plugin_filters': {}}}
+        self.assertEqual(self.service.archives(), empty)
         fresh = ManagementService(self.config, OrganizerEngine(self.root / 'engine-state'),
                                  JobStore(self.root / 'jobs.sqlite3'), state_dir=self.root / 'control-state')
-        self.assertEqual(fresh.archives(), {'archives': [], 'total': 0})
+        self.assertEqual(fresh.archives(), empty)
         self.assertTrue(fresh.delete_archive(self.job['id'], 1, spec)['already_deleted'])
 
     def crash_delete(self, phase, index, revision):

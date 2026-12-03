@@ -1741,6 +1741,10 @@ class TelegramRuntime:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            delay = getattr(exc, 'value', None)
+            if type(exc).__name__ in ('FloodWait', 'FloodPremiumWait') and type(delay) in (int, float) and 0 < delay <= 86400:
+                from .errors import RateLimitedError
+                raise RateLimitedError('Telegram 限流，请稍后重试', float(delay)) from exc
             raise UnavailableError("读取 Telegram 消息反应失败（{}）".format(type(exc).__name__)) from exc
         if not messages:
             raise NotFoundError("Telegram 来源消息已删除或当前账号无法访问")
@@ -1753,6 +1757,7 @@ class TelegramRuntime:
                       or source.get("chat_title") or str(numeric_chat_id))
         return {
             "chat_id": numeric_chat_id,
+            "chat_type": _chat_type(chat),
             "message_id": message_id,
             "chat_title": str(chat_title),
             "source_url": _telegram_message_link(message, chat_id),
@@ -2044,6 +2049,13 @@ def _telegram_message_link(message, chat_id):
     return None
 
 
+def _chat_type(chat):
+    """Use SDK peer metadata, never the ambiguous -100 numeric prefix."""
+    from .archive_query import source_type, SOURCE_LABELS
+    kind = source_type(getattr(chat, 'type', None))
+    return kind if kind in SOURCE_LABELS else 'unknown'
+
+
 def _serialize_group(group, fallback_chat_id):
     messages = sorted(group, key=lambda item: int(item.id))
     first = messages[0]
@@ -2078,6 +2090,9 @@ def _serialize_group(group, fallback_chat_id):
     if reactions is not None:
         result["reaction_counts"] = reactions
         result["reaction_counts_checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    kind = _chat_type(chat)
+    if kind != 'unknown':
+        result['chat_type'] = kind
     return _json_value(result)
 
 

@@ -116,8 +116,16 @@ HTTP 前缀、字段和动作见 `docs/organizer-contract.md`。全部写入需�
 - 归档列表附 `deletable/deletion_revision/deletion_reason`。`DELETE /archives/<job_id>/<index>` 必须显式提交 `{delete_files:true,expected_revision:<列表token>}`，拒绝任意 path/directory；保留密码、JSON 与 CSRF。只删除所选作品记录及本地整理文件，不删除同消息兄弟作品、原下载缓存或 Telegram 消息；历史任务保留审计及稳定 item offset，归档 tombstone 防止旧任务或元数据刷新复活。
 - 删除只确认 manifest 对应的作品文件夹仍是实际目录，并使用目录锁、无跟随链接的移动与递归清理；不再核对文件清单、文件大小、摘要、内容、额外旁车文件或符号链接。这样 Emby 新增/改写的元数据不会阻止删除；文件夹不存在、路径被替换、归档所有权冲突或 revision 过期时仍拒绝。journal+隔离目录支持崩溃回滚或重试清理；网页删除成功也会重新 GET 全列表确认。
 - `/archives` 条目提供 `plugin_id/plugin_version/plugin_data`：前两者来自生成该归档的固定规则，`plugin_data` 来自该规则 item 的可选有限 JSON `metadata`。插件可在 `plugin_data.schema_version` 保存独立的展示负载 schema 版本。前端按 `plugin_id` 调用同一插件的受信任卡片模块；卡片和详情布局、插件自有展示字段由插件实现，宿主不假设具体文件夹结构。历史归属通过插件包的显式 legacy-owner 声明解析，宿主不设置默认 Emby；不改写历史任务。稳定 `archive_id` 与 `schema_version` 独立于规则执行版本。
-- Emby 插件在作品详情入口下方单行显示已记录的反应计数，刷新按钮靠右；未知或空计数不显示占位文字。作品详情按来源频道/群组、原消息链接展示。归档条目带 `source_chat_title/source_chat_id/source_message_id/source_message_url` 以及 `reaction_counts/reaction_counts_checked_at`。反应是消息读取时的快照；旧归档可能是 `null`（尚未记录），空数组 `[]` 表示已确认无反应。`POST /archives/<job_id>/<index>/reactions` 需认证、JSON 对象和 CSRF；只读取该作品来源消息、核对频道和消息身份后更新 SQLite，并读回确认。该快照属于可变来源元数据，不改变归档作品的稳定身份或删除版本；刷新后仍可删除同一个作品目录。Telegram 不可用、消息不可访问、身份变化、响应格式不支持或持久化不一致时返回错误，保留先前快照；不获取反应者身份，也不启用后台持续轮询。
+- Emby 插件在作品详情入口下方单行显示已记录的反应计数，刷新按钮靠右；未知反应显示“反应未获取”，已知空快照显示“总反应 0”。作品详情按来源频道/群组、原消息链接展示。归档条目带 `source_chat_title/source_chat_id/source_message_id/source_message_url` 以及 `reaction_counts/reaction_counts_checked_at`。反应是消息读取时的快照；旧归档可能是 `null`（尚未记录），空数组 `[]` 表示已确认无反应。`POST /archives/<job_id>/<index>/reactions` 需认证、JSON 对象和 CSRF；只读取该作品来源消息、核对频道和消息身份后更新 SQLite，并读回确认。该快照属于可变来源元数据，不改变归档作品的稳定身份或删除版本；刷新后仍可删除同一个作品目录。Telegram 不可用、消息不可访问、身份变化、响应格式不支持或持久化不一致时返回错误，保留先前快照；不获取反应者身份，也不启用后台持续轮询。
 - JobStore 的 payload/snapshot 是 PRIVATE 运行时输入；HTTP jobs/channels/status/downloads/events 递归脱敏。日志中的已知配置值及 password/token/api_hash 等键值会被遮罩。
+
+## 归档查询与插件批量功能
+
+`GET /archives` 支持全库搜索、组合多选筛选以及首次归档时间/媒体总大小排序，再按 `limit/offset` 分页。`GET /archive-options` 提供本地来源、包和规则选项及带包命名空间的查询/功能扩展。公开描述的本地 ID 字段为 `local_id`，避免与秘密字段 `key` 的既有脱敏规则冲突。
+
+`GET /archive-actions/preview` 预览插件全部归档范围及数量；`POST /plugin-packages/<包ID>/archive-actions/<本地ID>` 需确认范围、revision 和幂等请求 ID。任务独立持久化，可通过 `/archive-actions` 及任务精确 GET 查看进度，`POST /archive-actions/<ID>/cancel` 请求取消；不重跑历史下载或整理。Emby 实现总反应数查询扩展和全包反应刷新；未知反应显示未获取，真实空快照显示总反应 0。
+
+默认口径、全部路由、扩展 manifest/provider 合同、限流/重启行为和隔离验证见 [归档查询与插件动作](archive-query-actions.md)。
 
 ## Telegram 集成注意事项
 

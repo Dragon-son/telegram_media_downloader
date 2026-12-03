@@ -502,7 +502,11 @@ class HTTPTests(unittest.TestCase):
 
     def test_archives_empty_and_no_arbitrary_file_read(self):
         self.login()
-        self.assertEqual({'archives': [], 'total': 0}, self.client.get('/api/organizer/archives').get_json())
+        empty = {'archives': [], 'total': 0, 'unfiltered_total': 0, 'offset': 0,
+                 'query': {'q': '', 'search_field': 'all', 'sort': 'archived_at',
+                           'direction': 'desc', 'source_types': [], 'source_ids': [],
+                           'plugin_ids': [], 'rule_ids': [], 'plugin_filters': {}}}
+        self.assertEqual(empty, self.client.get('/api/organizer/archives').get_json())
         self.assertEqual(404, self.client.get('/api/organizer/archives/missing/0/poster?path=/etc/passwd').status_code)
         outside = self.root / 'secret.jpg'
         outside.write_bytes(b'\xff\xd8\xffsecret-file')

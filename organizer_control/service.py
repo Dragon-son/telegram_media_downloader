@@ -3,6 +3,7 @@ import hashlib
 import inspect
 import json
 import re
+import threading
 import uuid
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -73,6 +74,16 @@ class ManagementService:
         self.jobs.secrets_provider = self.config.secret_values
         self.runtime = runtime
         self.auth = AuthStore(self.state_dir, self.config)
+        self._archive_actions_manager = None
+        self._archive_actions_lock = threading.Lock()
+
+    @property
+    def archive_actions(self):
+        with self._archive_actions_lock:
+            if self._archive_actions_manager is None:
+                from .archive_actions import ArchiveActions
+                self._archive_actions_manager = ArchiveActions(self)
+        return self._archive_actions_manager
 
     def safe(self, value) -> Any:
         secrets = self.config.secret_values()
@@ -642,9 +653,13 @@ class ManagementService:
             data.write_json('generated', relative, cleaned)
         return cleaned
 
-    def _archive_entries(self, *, project=True):
-        config, entries, seen = self.config.read(), [], set()
-        for job in self._all_jobs('completed'):
+    def _archive_entries(self, *, project=True, jobs=None):
+        from .archive_query import archive_metadata, timestamp
+        config, entries, seen = self.config.read(), [], {}
+        completed_times = self.jobs.archive_completed_times()
+        for job in (self._all_jobs('completed') if jobs is None else jobs):
+            if job.get('status') != 'completed':
+                continue
             result = job.get('result') or {}
             if not isinstance(result, dict) or not isinstance(result.get('items', []), list):
                 continue
@@ -664,9 +679,15 @@ class ManagementService:
                 owner = self._manifest_owner(result, job, self.packages)
                 archive_id, source, source_identity, stable_key = self._archive_identity(
                     job, result, item, index, owner, root)
+                metadata = archive_metadata(job, item, record, source)
+                metadata['archived_at'] = completed_times.get(job['id']) or metadata['archived_at']
                 if archive_id in seen:
+                    old = seen[archive_id]
+                    stamp = timestamp(metadata['archived_at'])
+                    prior = timestamp(old.get('archived_at'))
+                    if stamp is not None and (prior is None or stamp < prior):
+                        old['archived_at'] = metadata['archived_at']
                     continue
-                seen.add(archive_id)
                 version = result.get('plugin_version', job.get('plugin_version'))
                 poster_url = None
                 if isinstance(item.get('poster'), str) and record.get('poster'):
@@ -715,31 +736,39 @@ class ManagementService:
                         if key not in reserved:
                             entry[key] = value
                 entry.update(deletion)
+                # Query identity and byte evidence are host-owned, not renderer overrides.
+                entry.update(metadata)
+                entry['plugin_name'] = package.manifest.get('name', owner) if package is not None else ''
+                entry['source_message_id'] = source.get('message_id')
                 if owner is None:
                     entry.update(deletable=False, deletion_revision=None,
                                  deletion_reason='归档所有者不可用；已保留原记录')
                 entries.append(entry)
+                seen[archive_id] = entry
         return entries
 
-    def archives(self, limit=None, offset=0):
+    def archives(self, limit=None, offset=0, *, query=None):
+        from . import archive_query
         pagination(limit if limit is not None else 1000, offset)
         entries = self._archive_entries()
-        return {'archives': entries[offset:offset + limit] if limit is not None else entries[offset:],
-                'total': len(entries)}
+        selected, normalized = archive_query.apply(self, entries, query, archive_query.capabilities(self))
+        return {'archives': selected[offset:offset + limit] if limit is not None else selected[offset:],
+                'total': len(selected), 'unfiltered_total': len(entries), 'offset': offset,
+                'query': normalized}
+
+    def archive_options(self):
+        from . import archive_query
+        return archive_query.options(self, self._archive_entries(), archive_query.capabilities(self))
+
+    def archive_action_preview(self, identifier, action):
+        return self.archive_actions.preview(identifier, action)
+
+    def start_archive_action(self, identifier, action, body):
+        return self.archive_actions.start(identifier, action, body)
 
     def _all_archive_entries(self, *, project=True):
-        if not project:
-            # Generic deletion resolves the same committed ownership/revision
-            # checks without loading providers or inspecting mutable card data.
-            return self._archive_entries(project=False)
-        offset, result = 0, []
-        while True:
-            batch = self.archives(limit=1000, offset=offset)
-            result.extend(batch['archives'])
-            offset += len(batch['archives'])
-            if offset >= batch['total'] or not batch['archives']:
-                break
-        return result
+        # One complete local snapshot, without query-extension side effects.
+        return self._archive_entries(project=project)
 
     def _archive_by_id(self, archive_id, *, project=True):
         if not isinstance(archive_id, str) or not re.fullmatch(r'arc_[0-9a-f]{64}', archive_id):

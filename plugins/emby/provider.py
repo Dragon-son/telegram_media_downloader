@@ -85,3 +85,40 @@ def archive_action(service, job_id, index, action, body=None):
             raise ValidationError('反应刷新不接受客户端路径或参数')
     from . import api
     return api.refresh_reactions(service, job_id, index)
+
+
+def archive_query_value(entry, key):
+    """Plugin-local metrics; missing data is not a real zero."""
+    data = entry.get('plugin_data') or {}
+    compatibility = data.get('compatibility') or {}
+    counts = compatibility.get('reaction_counts', entry.get('reaction_counts'))
+    known = (isinstance(counts, list) and len(counts) <= 100 and all(
+        isinstance(x, dict) and type(x.get('count')) is int and x['count'] >= 0 for x in counts))
+    if key == 'total_reactions':
+        return sum(x['count'] for x in counts) if known else None
+    if key == 'reaction_state':
+        return 'known' if known else 'unknown'
+    if key == 'rating':
+        return str((data.get('card') or {}).get('rating') or '')
+    return None
+
+
+def archive_batch_item(service, entry, action, cache):
+    """Refresh one work; share a validated source read across sibling works."""
+    if action != 'refresh_reactions':
+        raise ValidationError('不支持的 Emby 批量动作')
+    from . import api
+    _job, _source, chat_id, message_id = api._validated_source(service, entry['job_id'], entry['index'])
+    key = (chat_id, message_id)
+    if key not in cache:
+        callback = getattr(service.runtime, 'refresh_archive_reactions', None) if service.runtime else None
+        if not callable(callback):
+            from organizer_control.errors import UnavailableError
+            raise UnavailableError('Telegram 运行时未连接')
+        value = callback(entry['job_id'], entry['index'])
+        # Do not cache an unvalidated response; persisting it verifies exact source identity.
+        api.persist_reactions(service, entry['job_id'], entry['index'], value, expected_source=key)
+        cache[key] = value
+    else:
+        api.persist_reactions(service, entry['job_id'], entry['index'], cache[key], expected_source=key)
+    return {'status': 'succeeded'}

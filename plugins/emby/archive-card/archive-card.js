@@ -33,7 +33,8 @@
           ? reaction.emoji : (typeof reaction.label === 'string' && reaction.label ? reaction.label : '');
         return label ? `${label} ${reaction.count}` : '';
       }).filter(Boolean);
-    values.textContent = counts.join(' · ');
+    const known = Array.isArray(field(item, 'reaction_counts'));
+    values.textContent = counts.join(' · ') || (known ? '总反应 0' : '反应未获取');
     const checked = field(item, 'reaction_counts_checked_at');
     if (checked) values.title = `读取时间：${String(checked)}`;
     const refresh = actions.actionButton(item, 'refresh_reactions', '刷新反应数量', 'refresh');
@@ -95,6 +96,8 @@
     const fields = [
       ['作者', field(item, 'author')],
       ['归档目录', item.directory],
+      ['首次归档时间', item.archived_at || '未记录'],
+      ['归档媒体总大小', item.media_size === null || item.media_size === undefined ? '未知' : `${String(item.media_size)} 字节`],
       ['来源频道/群组', field(item, 'source_chat_title') || item.source_chat_title || item.source_chat_id || '未记录'],
       ['消息链接', sourceMessageLink(item, ui)],
       ['归档 ID', item.archive_id],

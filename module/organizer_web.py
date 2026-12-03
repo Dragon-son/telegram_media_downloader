@@ -1,6 +1,7 @@
 """Independent authenticated organizer UI/API; never imports legacy sessions or clients."""
 import hmac
 import io
+import json
 import secrets
 import threading
 import time
@@ -330,7 +331,54 @@ def create_app(service: ManagementService, *, cookie_secure=False):
 
     @app.route(PREFIX + '/archives')
     def archives():
-        return jsonify(service.archives(limit=integer_arg('limit', None), offset=integer_arg('offset', 0)))
+        query = {}
+        if len(request.query_string) > 16384:
+            raise ValidationError('归档查询参数过长')
+        allowed = {'q', 'search_field', 'sort', 'direction', 'source_types', 'source_ids', 'plugin_ids', 'rule_ids', 'plugin_filters', 'limit', 'offset'}
+        if set(request.args) - allowed:
+            raise ValidationError('不支持的归档查询参数')
+        for key in ('q', 'search_field', 'sort', 'direction'):
+            if key in request.args:
+                if len(request.args.getlist(key)) != 1:
+                    raise ValidationError('重复的归档查询参数')
+                query[key] = request.args[key]
+        for key in ('source_types', 'source_ids', 'plugin_ids', 'rule_ids'):
+            if key in request.args:
+                query[key] = request.args.getlist(key)
+        if 'plugin_filters' in request.args:
+            if len(request.args.getlist('plugin_filters')) != 1:
+                raise ValidationError('重复的插件筛选参数')
+            try:
+                query['plugin_filters'] = json.loads(request.args['plugin_filters'])
+            except (ValueError, RecursionError) as exc:
+                raise ValidationError('无效插件筛选 JSON') from exc
+        return jsonify(service.archives(limit=integer_arg('limit', None), offset=integer_arg('offset', 0), query=query))
+
+    @app.route(PREFIX + '/archive-options')
+    def archive_options():
+        return jsonify(service.safe(service.archive_options()))
+
+    @app.route(PREFIX + '/archive-actions/preview')
+    def archive_action_preview():
+        return jsonify(service.safe(service.archive_action_preview(request.args.get('plugin_id'), request.args.get('action'))))
+
+    @app.route(PREFIX + '/plugin-packages/<identifier>/archive-actions/<action>', methods=['POST'])
+    def start_archive_action(identifier, action):
+        return jsonify(task=service.safe(service.start_archive_action(identifier, action, body()))), 202
+
+    @app.route(PREFIX + '/archive-actions')
+    def archive_actions():
+        return jsonify(service.safe(service.archive_actions.list()))
+
+    @app.route(PREFIX + '/archive-actions/<identifier>')
+    def archive_action_status(identifier):
+        return jsonify(task=service.safe(service.archive_actions.get(identifier)))
+
+    @app.route(PREFIX + '/archive-actions/<identifier>/cancel', methods=['POST'])
+    def cancel_archive_action(identifier):
+        if body():
+            raise ValidationError('取消任务不接受额外参数')
+        return jsonify(task=service.safe(service.archive_actions.cancel(identifier)))
 
     @app.route(PREFIX + '/archives/<identifier>/<int:index>/reactions', methods=['POST'])
     def refresh_archive_reactions(identifier, index):

@@ -125,6 +125,12 @@ class JobStore:
             result['steps'] = [dict(r) for r in conn.execute('SELECT time,status,step,progress,error FROM steps WHERE job_id=? ORDER BY id', (str(job_id),))]
             return result
 
+    def archive_completed_times(self):
+        """First completion is unaffected by mutable updated_at/reaction reads."""
+        with self._connection() as conn:
+            return {row['job_id']: row['completed_at'] for row in conn.execute(
+                "SELECT job_id,MIN(time) AS completed_at FROM steps WHERE status='completed' GROUP BY job_id")}
+
     def _dedupe(self, kind, source, source_key, snapshot, plugin_id, plugin_version, explicit):
         if explicit is not None:
             if not isinstance(explicit, str) or not explicit:
@@ -393,7 +399,7 @@ class JobStore:
         """Persist a reaction snapshot only while the completed archive source is unchanged."""
         if not isinstance(source_updates, Mapping):
             raise ValidationError('source_updates 必须是对象')
-        allowed = {'reaction_counts', 'reaction_counts_checked_at', 'chat_title', 'source_url'}
+        allowed = {'reaction_counts', 'reaction_counts_checked_at', 'chat_title', 'source_url', 'chat_type'}
         if set(source_updates) - allowed:
             raise ValidationError('reaction 更新包含不支持的字段')
         with self._connection() as conn:

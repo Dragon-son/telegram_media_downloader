@@ -258,8 +258,12 @@ function fixture({ authenticated = true, setup = false, hash = '#overview', offl
     else if (/^\/jobs\/[^/]+$/.test(endpoint) && method === 'GET') data = { job: server.jobs.find(item => item.id === endpoint.split('/')[2]) };
     else if (endpoint === '/archives') {
       const offset = Number(address.searchParams.get('offset') || 0), limit = Number(address.searchParams.get('limit') || 24);
-      data = { archives: server.archives.slice(offset, offset + limit), total: server.archives.length };
+      const q = (address.searchParams.get('q') || '').toLocaleLowerCase();
+      const rows = server.archives.filter(item => !q || `${item.plugin_id} ${server.packageDescriptors.find(value => value.id === item.plugin_id)?.name || ''} ${item.rule_id || ''} ${item.rule_name || ''} ${JSON.stringify(item.plugin_data)} ${item.title || ''}`.toLocaleLowerCase().includes(q));
+      data = { archives: rows.slice(offset, offset + limit), total: rows.length, unfiltered_total: server.archives.length };
     }
+    else if (endpoint === '/archive-options') data = { source_types: [], sources: [], plugins: [], rules: [], search_fields: [{ id: 'all', label: '全部可搜索信息' }], sorts: [{ id: 'archived_at', label: '归档时间' }, { id: 'media_size', label: '媒体文件总大小' }], filters: [], actions: [], unavailable: [] };
+    else if (endpoint === '/archive-actions') data = { tasks: [] };
     else if (/^\/archive-items\/[^/]+\/actions\/[A-Za-z][A-Za-z0-9_-]*$/.test(endpoint) && method === 'POST') {
       const [, , archiveKey, , action] = endpoint.split('/');
       const item = server.archives.find(value => value.archive_id === archiveKey);
@@ -457,6 +461,7 @@ domTest('a second package adds channel fields and an archive renderer without ho
     await waitFor(() => f.byId('archives-list').querySelector('.notes-card'));
     assert.match(f.byId('archives-list').textContent, /插件数据卡片名/);
     f.input('archive-search', '插件数据卡片名');
+    await waitFor(() => f.byId('archives-list').querySelector('.notes-card'));
     assert.ok(f.byId('archives-list').querySelector('.notes-card'));
     assert.deepEqual(f.errors, []);
   } finally { f.dom.window.close(); }
@@ -1124,6 +1129,7 @@ domTest('mobile navigation is keyboard-contained and removes offscreen links fro
 
 require('./archive-queues.cjs')({ domTest, assert, fixture, tick, waitFor });
 require('./job-cancel.cjs')({ domTest, assert, fixture, tick, waitFor });
+require('./archive-query.cjs')({ domTest, assert, fixture, tick, waitFor });
 
 // Copy regressions use the real template, app and package registry via fixture().
 // This second package is synthetic and has no package-specific host implementation.
@@ -1555,8 +1561,10 @@ domTest('two rules share package archive cards and details while package and rul
     assert.match(f.byId('archives-list').textContent, /番号规则甲/);
     assert.match(f.byId('archives-list').textContent, /番号规则乙/);
     f.input('archive-search', 'Emby');
+    await waitFor(() => f.byId('archives-list').querySelectorAll('.emby-archive-card').length === 2);
     assert.equal(f.byId('archives-list').querySelectorAll('.emby-archive-card').length, 2);
     f.input('archive-search', 'catalog-a');
+    await waitFor(() => f.byId('archives-list').querySelectorAll('.emby-archive-card').length === 1);
     assert.equal(f.byId('archives-list').querySelectorAll('.emby-archive-card').length, 1);
     assert.match(f.byId('archives-list').textContent, /番号规则甲/);
     const detail = f.byId('archives-list').querySelector('button'); detail.click();
