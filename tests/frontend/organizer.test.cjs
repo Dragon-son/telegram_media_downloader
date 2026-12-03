@@ -1458,3 +1458,111 @@ domTest('empty routing cannot save and rule removal has no implicit ordinary-dow
     assert.match(f.byId('channel-rules-help').textContent, /全部|未匹配/);
   } finally { f.dom.window.close(); }
 });
+
+// Append-only rule-to-package regressions: no original case is replaced.
+function addBoundRule(f, id = 'catalog-rule', owner = 'emby') {
+  const record = { id, package_id: owner, name: '番号规则', filename: `${id}.py`, code: 'saved rule code', version: 2, history: [{ version: 1 }, { version: 2 }] };
+  f.server.plugins.push(record); return record;
+}
+function pickRule(f, id) {
+  const button = [...f.byId('plugins-list').querySelectorAll('button')].find(node => node.textContent.includes(`${id}.py`));
+  assert.ok(button); button.click();
+}
+
+domTest('new rule explicitly belongs to a package without overwriting its existing rule', async () => {
+  const f = fixture({ hash: '#plugins' });
+  try {
+    await waitFor(() => f.byId('plugins-list').querySelector('button'));
+    const original = JSON.stringify(f.server.plugins[0]);
+    f.byId('plugin-new').click();
+    f.input('plugin-id', 'new-catalog'); f.input('plugin-name', '番号规则');
+    f.input('plugin-filename', 'new_catalog.py'); f.input('plugin-code', 'synthetic rule code');
+    f.input('plugin-package-id', 'emby'); f.submit('plugin-form');
+    await waitFor(() => f.byId('plugin-id').readOnly);
+    const call = f.calls.find(call => call.method === 'POST' && call.endpoint === '/plugins');
+    assert.equal(call.body.package_id, 'emby');
+    assert.equal(f.byId('plugin-package-id').value, 'emby');
+    assert.equal(f.byId('plugin-package-id').disabled, true);
+    assert.equal(JSON.stringify(f.server.plugins[0]), original);
+    assert.equal(f.calls.some(call => call.method === 'PUT' && call.endpoint === '/plugins/emby'), false);
+    assert.ok(f.calls.some(call => call.method === 'GET' && call.endpoint === '/plugin-packages/emby/settings'));
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('existing unbound rule attaches owner with version guard, readback and preserved rename drafts', async () => {
+  const f = fixture({ hash: '#plugins' }); const record = addBoundRule(f, 'catalog-rule', null);
+  f.server.overrides.set('PUT /plugins/catalog-rule', ({ body }) => {
+    assert.equal(body.expected_version, 2);
+    Object.assign(record, { code: body.code, package_id: body.package_id, version: 3 });
+    return new Response(JSON.stringify({ plugin: record }), { status: 200 });
+  });
+  try {
+    await waitFor(() => f.byId('plugins-list').textContent.includes('catalog-rule.py'));
+    pickRule(f, 'catalog-rule'); await waitFor(() => f.byId('plugin-id').value === 'catalog-rule');
+    assert.equal(f.byId('plugin-package-id').disabled, false);
+    f.input('plugin-package-id', 'emby'); f.input('plugin-code', 'updated rule code');
+    f.input('plugin-name', '尚未应用的名称'); f.submit('plugin-form');
+    await waitFor(() => f.byId('plugin-version-label').textContent.includes('v3'));
+    assert.equal(f.byId('plugin-id').value, 'catalog-rule');
+    assert.equal(f.byId('plugin-package-id').value, 'emby');
+    assert.equal(f.byId('plugin-package-id').disabled, true);
+    assert.equal(f.byId('plugin-name').value, '尚未应用的名称');
+    assert.equal(f.byId('plugin-dirty').hidden, false);
+    assert.equal(f.byId('plugin-package-editor').hidden, false);
+    assert.equal(f.calls.some(call => call.endpoint === '/plugin-packages/catalog-rule/settings'), false);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('binding readback mismatch remains an error and retains the unsaved owner and code', async () => {
+  const f = fixture({ hash: '#plugins' }); addBoundRule(f, 'catalog-rule', null);
+  try {
+    await waitFor(() => f.byId('plugins-list').textContent.includes('catalog-rule.py'));
+    pickRule(f, 'catalog-rule'); await waitFor(() => f.byId('plugin-id').value === 'catalog-rule');
+    f.input('plugin-package-id', 'emby'); f.input('plugin-code', 'retained draft'); f.submit('plugin-form');
+    await waitFor(() => !f.byId('plugin-error').hidden);
+    assert.match(f.byId('plugin-error').textContent, /所属插件|读回/);
+    assert.equal(f.byId('plugin-package-id').value, 'emby');
+    assert.equal(f.byId('plugin-code').value, 'retained draft');
+    assert.equal(f.byId('plugin-package-id').disabled, false);
+    assert.equal(f.byId('plugin-dirty').hidden, false);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('a bound custom rule uses package-owned settings and channel fields rather than its rule ID', async () => {
+  const f = fixture({ hash: '#plugins' }); addBoundRule(f);
+  try {
+    await waitFor(() => f.byId('plugins-list').textContent.includes('catalog-rule.py'));
+    pickRule(f, 'catalog-rule'); await waitFor(() => f.byId('plugin-package-editor').hidden === false);
+    assert.equal(f.byId('plugin-package-id').value, 'emby');
+    assert.ok(f.calls.some(call => call.endpoint === '/plugin-packages/emby/settings'));
+    assert.equal(f.calls.some(call => call.endpoint === '/plugin-packages/catalog-rule/settings'), false);
+    await f.route('channels'); f.byId('page-actions').querySelector('button').click();
+    await waitFor(() => f.byId('channel-dialog').open);
+    changeRouting(f, f.byId('channel-plugin'), 'catalog-rule');
+    assert.ok(f.byId('channel-plugin-fields').querySelector('[data-channel-field-key="rating"]'));
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('two rules share package archive cards and details while package and rule searches stay distinct', async () => {
+  const f = fixture({ hash: '#archives' });
+  f.server.archives[0].rule_id = 'catalog-a'; f.server.archives[0].rule_name = '番号规则甲';
+  f.server.archives.push({ ...f.server.archives[0], archive_id: `arc_${'b'.repeat(64)}`, rule_id: 'catalog-b', rule_name: '番号规则乙' });
+  try {
+    await waitFor(() => f.byId('archives-list').querySelectorAll('.emby-archive-card').length === 2);
+    assert.match(f.byId('archives-list').textContent, /番号规则甲/);
+    assert.match(f.byId('archives-list').textContent, /番号规则乙/);
+    f.input('archive-search', 'Emby');
+    assert.equal(f.byId('archives-list').querySelectorAll('.emby-archive-card').length, 2);
+    f.input('archive-search', 'catalog-a');
+    assert.equal(f.byId('archives-list').querySelectorAll('.emby-archive-card').length, 1);
+    assert.match(f.byId('archives-list').textContent, /番号规则甲/);
+    const detail = f.byId('archives-list').querySelector('button'); detail.click();
+    await waitFor(() => f.byId('detail-dialog').open);
+    assert.match(f.byId('detail-kicker').textContent, /Emby/);
+    assert.match(f.byId('detail-body').textContent, /番号规则甲/);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});

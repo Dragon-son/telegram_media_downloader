@@ -65,6 +65,8 @@ class ManagementService:
         self.packages = (engine_packages if isinstance(engine_packages, PackageCatalog)
                          else configured_packages if isinstance(configured_packages, PackageCatalog)
                          else PackageCatalog())
+        if self.packages.rule_state_dir is None:
+            self.packages = self.packages.for_state(self.state_dir)
         self.config.packages = self.packages
         self.config.plugin_state_dir = self.state_dir
         self.jobs = jobs or JobStore(self.state_dir / 'jobs.sqlite3')
@@ -230,7 +232,8 @@ class ManagementService:
             raise ConflictError('该稳定 id 已软删除；请为新插件使用新 id')
         if any(p['id'] == identifier for p in self.plugins()):
             raise ConflictError('插件 id 已存在')
-        self._plugins().create(identifier, name, file_name, code)
+        assignment = {'package_id': spec['package_id']} if 'package_id' in spec else {}
+        self._plugins().create(identifier, name, file_name, code, **assignment)
         result = self._plugin(identifier)
         self.jobs.log('info', '创建插件 ' + identifier)
         return result
@@ -244,7 +247,8 @@ class ManagementService:
         expected = spec.get('expected_version', spec.get('version'))
         if expected is not None and (type(expected) is not int or expected < 1):
             raise ValidationError('expected_version 必须是正整数')
-        self._plugins().update(identifier, code, name=name, filename=file_name, expected_version=expected)
+        assignment = {'package_id': spec['package_id']} if 'package_id' in spec else {}
+        self._plugins().update(identifier, code, name=name, filename=file_name, expected_version=expected, **assignment)
         result = self._plugin(identifier)
         self.jobs.log('info', '更新插件 ' + identifier)
         return result
@@ -558,6 +562,9 @@ class ManagementService:
         raise ValidationError('归档卡片必须是有限 JSON 数据')
 
     def _archive_identity(self, job, result, item, index, owner, root):
+        # Display ownership may be attached later. Reproduce the original
+        # direct-ID hash so old unknown-rule archives retain their stable IDs.
+        owner = self._manifest_owner(result, job, self.packages, resolve_rules=False)
         source = self._archive_source(job, result)
         chat_id = source.get('chat_id')
         media_group_id, message_id = source.get('media_group_id'), source.get('message_id')
@@ -593,7 +600,7 @@ class ManagementService:
         return 'arc_' + digest, source, source_identity, stable_key
 
     @staticmethod
-    def _manifest_owner(result, job, catalog):
+    def _manifest_owner(result, job, catalog, *, resolve_rules=True):
         try:
             row = dict(job) if isinstance(job, dict) else {}
             # SQLite rows expose plugin_id=None even for pre-package jobs. Treat
@@ -601,7 +608,7 @@ class ManagementService:
             # hard ownership failure in PackageCatalog.owner.
             if 'plugin_id' not in result and row.get('plugin_id') is None:
                 row.pop('plugin_id', None)
-            owner = catalog.owner(result, row)
+            owner = catalog.owner(result, row, resolve_rules=resolve_rules)
         except (AttributeError, TypeError, ValueError):
             return None
         return owner if isinstance(owner, str) else None
@@ -689,7 +696,10 @@ class ManagementService:
                         plugin_data = self._safe_archive_value(raw)
                     except ValidationError:
                         plugin_data = {}
-                entry = {'archive_id': archive_id, 'plugin_id': owner,
+                rule_id = result.get('plugin_id', job.get('plugin_id'))
+                rule_info = self.packages.rule_info(rule_id, version)
+                entry = {'archive_id': archive_id, 'plugin_id': owner, 'rule_id': rule_id,
+                         'rule_name': rule_info.get('name', rule_id),
                          'plugin_version': version, 'plugin_data': self.safe(plugin_data),
                          'plugin_actions_supported': supported,
                          'title': item.get('title', ''), 'author': item.get('author', ''),
@@ -698,7 +708,7 @@ class ManagementService:
                 if supported and isinstance(compatibility, Mapping):
                     # Packages may add their own public display fields, but
                     # cannot replace host-selected identity or file authority.
-                    reserved = {'archive_id', 'plugin_id', 'plugin_version', 'plugin_data',
+                    reserved = {'archive_id', 'plugin_id', 'rule_id', 'rule_name', 'plugin_version', 'plugin_data',
                                 'plugin_actions_supported', 'directory', 'job_id', 'index',
                                 'deletable', 'deletion_revision', 'deletion_reason'}
                     for key, value in compatibility.items():

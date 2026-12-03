@@ -296,6 +296,12 @@
     return state.packageLoad;
   }
   function packageFor(id) { return (state.packages || []).find(item => item.id === id) || null; }
+  function rulePackageId(value) {
+    const record = isObject(value) ? value : (collection('plugins') || []).find(item => item.id === value) || { id: value };
+    if (own(record, 'package_id')) return typeof record.package_id === 'string' ? record.package_id : '';
+    return packageFor(record.id)?.id || '';
+  }
+  function packageForRule(id) { return packageFor(rulePackageId(id)); }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -669,13 +675,13 @@
     select.replaceChildren(...options); select.value = selected; syncChannelPlugin();
   }
   function channelFields(pluginId) {
-    const descriptor = packageFor(pluginId);
+    const descriptor = packageForRule(pluginId);
     return descriptor && Array.isArray(descriptor.channel_fields) ? descriptor.channel_fields : [];
   }
   function renderChannelPluginFields(pluginId, channel = {}, target = $('channel-plugin-fields'), idPrefix = 'channel-plugin-field') {
     target.replaceChildren();
     const fields = channelFields(pluginId);
-    const packageError = state.packageErrors.get(pluginId);
+    const packageError = state.packageErrors.get(rulePackageId(pluginId));
     if (!fields.length) {
       target.hidden = true;
       if (pluginId && packageError) {
@@ -737,7 +743,7 @@
       state.channelOptionsOwner = pluginId;
     }
     renderChannelPluginFields(pluginId, { ...state.channelSourceRecord, plugin_options: state.channelPluginOptions });
-    const descriptor = packageFor(pluginId);
+    const descriptor = packageForRule(pluginId);
     setText('channel-plugin-help', active ? descriptor && descriptor.author_help || '先检查完整媒体组；作者白名单留空不限制已识别作者，作者是否必需由规则决定。' : '不整理时沿用原下载逻辑，作者白名单不参与过滤。');
   }
   function channelPluginOptions(pluginId = $('channel-plugin').value, target = $('channel-plugin-fields'), baseline = state.channelPluginOptions) {
@@ -808,7 +814,7 @@
       const enabledLabel = el('label', 'check-label'); const enabled = el('input'); enabled.type = 'checkbox'; enabled.checked = rule.enabled; enabled.dataset.routeEnabled = ''; enabledLabel.append(enabled, el('span', '', '启用此规则')); fields.append(enabledLabel);
       const authorField = el('div', 'field full-span'); const authorLabel = el('label', '', '此规则的作者白名单');
       const authorInput = el('textarea'); authorInput.rows = 2; authorInput.id = `route-${rule.id}-authors`; authorInput.dataset.routeAuthors = ''; authorInput.value = rule.authors.join('\n'); authorLabel.htmlFor = authorInput.id;
-      const descriptor = packageFor(rule.plugin_id);
+      const descriptor = packageForRule(rule.plugin_id);
       const help = el('p', 'field-help', descriptor && descriptor.author_help || '留空不限制已识别作者；是否必须识别作者由规则决定。只匹配作者行，不使用发送者或任意标签。');
       help.id = `route-${rule.id}-help`; authorInput.setAttribute('aria-describedby', help.id); authorField.append(authorLabel, authorInput, help); fields.append(authorField);
       const options = el('div', 'form-grid full-span'); options.dataset.routeFields = '';
@@ -1330,8 +1336,8 @@
     const items = body.archives.filter(item => {
       if (!query) return true;
       const pluginId = archiveProviderId(item), renderer = pluginId && window.OrganizerArchiveCardPlugins?.get(pluginId);
-      let text = `${printable(item.plugin_id, '')} ${printable(item.archive_id, '')}`;
-      try { if (renderer && typeof renderer.searchText === 'function') text = renderer.searchText(item) || ''; } catch (_) { text = ''; }
+      let text = `${printable(item.plugin_id, '')} ${printable(packageFor(item.plugin_id)?.name, '')} ${printable(item.rule_id, '')} ${printable(item.rule_name, '')} ${printable(item.archive_id, '')}`;
+      try { if (renderer && typeof renderer.searchText === 'function') text += ` ${renderer.searchText(item) || ''}`; } catch (_) { /* Keep trusted package/rule identity searchable. */ }
       return String(text).toLocaleLowerCase().includes(query);
     });
     setText('archive-summary', `共 ${body.total} 部作品${query ? ` · 当前页匹配 ${items.length} 部` : ''}`);
@@ -1478,10 +1484,10 @@
       const node = button('', null, buttonNode => run(buttonNode, () => selectPlugin(plugin.id), 'plugin-error'), 'plugin-choice');
       node.disabled = state.pluginBusy;
       node.setAttribute('aria-pressed', String(!!state.plugin && !state.plugin.isNew && String(state.plugin.record.id) === String(plugin.id)));
-      const copy = el('span', 'plugin-choice-copy'); copy.append(el('strong', '', plugin.name || plugin.id), el('small', 'mono', `${plugin.filename || plugin.id} · 规则版本 v${plugin.version}`)); node.append(icon('code'), copy); return node;
+      const copy = el('span', 'plugin-choice-copy'); copy.append(el('strong', '', plugin.name || plugin.id), el('small', 'mono', `${packageForRule(plugin.id)?.name || '未关联插件'} · ${plugin.filename || plugin.id} · 规则版本 v${plugin.version}`)); node.append(icon('code'), copy); return node;
     }));
   }
-  function pluginSnapshot() { return { id: $('plugin-id').value.trim(), name: $('plugin-name').value.trim(), filename: $('plugin-filename').value.trim(), code: $('plugin-code').value }; }
+  function pluginSnapshot() { return { id: $('plugin-id').value.trim(), package_id: $('plugin-package-id').value, name: $('plugin-name').value.trim(), filename: $('plugin-filename').value.trim(), code: $('plugin-code').value }; }
   function pluginDirty() { return !!state.plugin && (!deepEqual(pluginSnapshot(), state.plugin.base) || !!state.packageEditor?.isDirty?.()); }
   function updatePluginDirty() {
     const dirty = pluginDirty();
@@ -1505,7 +1511,8 @@
     const target = $('plugin-package-editor');
     target.replaceChildren(); state.packageEditor = null;
     if (!state.plugin || state.plugin.isNew) { target.hidden = true; return; }
-    const descriptor = packageFor(state.plugin.record.id), editor = packageEditorFor(state.plugin.record.id);
+    const owner = rulePackageId(state.plugin.record);
+    const descriptor = packageFor(owner), editor = packageEditorFor(owner);
     if (!descriptor || !editor || state.packageErrors.has(descriptor.id)) { target.hidden = true; return; }
     target.hidden = false;
     if (!state.packageSettings) {
@@ -1530,7 +1537,7 @@
   async function savePackageSettings(options) {
     if (state.packageSettingsBusy) throw new Error('插件包设置正在保存，请稍后重试。');
     if (!state.plugin || state.plugin.isNew || !state.packageSettings) throw new Error('未能读取当前插件包设置与修订版本，不能安全保存。');
-    const id = state.plugin.record.id, epoch = state.sessionEpoch;
+    const ruleId = state.plugin.record.id, id = rulePackageId(state.plugin.record), epoch = state.sessionEpoch;
     assertSafeKeys(options);
     state.packageSettingsBusy = true;
     try {
@@ -1538,7 +1545,7 @@
         method: 'PUT', body: { options, revision: state.packageSettings.revision },
       }), id);
       const readback = validatePackageSettings(await api(`/plugin-packages/${encodeURIComponent(id)}/settings`), id);
-      if (epoch !== state.sessionEpoch || !state.authenticated || !state.plugin || state.plugin.record.id !== id) throw new Error('保存期间会话或所选插件已变化。');
+      if (epoch !== state.sessionEpoch || !state.authenticated || !state.plugin || state.plugin.record.id !== ruleId || rulePackageId(state.plugin.record) !== id) throw new Error('保存期间会话或所选插件已变化。');
       if (!deepEqual(result.options, options) || !deepEqual(readback.options, options) || !deepEqual(result.options, readback.options)
           || !deepEqual(result.revision, readback.revision)) throw new Error('插件包设置已提交，但读回值或修订版本不一致；草稿已保留。');
       state.packageSettings = readback; state.packageEditorError = '';
@@ -1546,9 +1553,14 @@
     } finally { state.packageSettingsBusy = false; updatePluginDirty(); }
   }
   function applyPlugin(record, { isNew = false, preserve = {}, preservePackageEditor = false } = {}) {
-    state.plugin = { record, isNew, base: { id: String(record.id || ''), name: record.name || '', filename: record.filename || '', code: record.code || '' } };
+    const owner = rulePackageId(record);
+    const selector = $('plugin-package-id');
+    const choices = [new Option('未关联插件（通用规则）', ''), ...(state.packages || []).map(item => new Option(item.name || item.id, item.id))];
+    if (owner && !choices.some(item => item.value === owner)) choices.push(new Option(`${owner}（插件包不可用）`, owner));
+    selector.replaceChildren(...choices); selector.disabled = !isNew && !!owner;
+    state.plugin = { record, isNew, base: { id: String(record.id || ''), package_id: owner, name: record.name || '', filename: record.filename || '', code: record.code || '' } };
     const values = { ...state.plugin.base, ...preserve };
-    for (const [key, value] of Object.entries(values)) $(`plugin-${key}`).value = value;
+    for (const [key, value] of Object.entries(values)) $(`plugin-${key.replace("_", "-")}`).value = value;
     $('plugin-id').readOnly = !isNew;
     $('plugin-name').required = isNew;
     $('plugin-filename').required = isNew;
@@ -1569,10 +1581,8 @@
     await loadPackages();
     const before = state.plugin ? pluginSnapshot() : null;
     const serial = ++state.pluginRequest;
-    const [recordResponse, settingsResult] = await Promise.all([
-      api(`/plugins/${encodeURIComponent(id)}`), readPackageSettings(id),
-    ]);
-    const record = pluginRecord(recordResponse, id);
+    const record = pluginRecord(await api(`/plugins/${encodeURIComponent(id)}`), id);
+    const settingsResult = await readPackageSettings(rulePackageId(record));
     if (serial !== state.pluginRequest) return;
     if (!state.authenticated) return;
     if (before && !deepEqual(before, pluginSnapshot()) && !window.confirm('读取规则期间编辑内容发生了变化。仍要切换并放弃这些修改吗？')) return;
@@ -1606,10 +1616,17 @@
     const expectedVersion = state.plugin.record.version;
     lockPlugin(true);
     try {
-      await api(create ? '/plugins' : `/plugins/${encodeURIComponent(draft.id)}`, { method: create ? 'POST' : 'PUT', body: create ? draft : { code: draft.code, expected_version: expectedVersion } });
+      const assignmentChanged = draft.package_id !== state.plugin.base.package_id;
+      const body = create ? { id: draft.id, name: draft.name, filename: draft.filename, code: draft.code } : { code: draft.code, expected_version: expectedVersion };
+      if ((create && draft.package_id) || assignmentChanged) body.package_id = draft.package_id || null;
+      await api(create ? '/plugins' : `/plugins/${encodeURIComponent(draft.id)}`, { method: create ? 'POST' : 'PUT', body });
       const record = pluginRecord(await api(`/plugins/${encodeURIComponent(draft.id)}`), draft.id);
-      if (record.code !== draft.code) throw new Error('保存请求已返回，但读回脚本与本次内容不同。草稿已保留，请检查版本冲突。');
-      applyPlugin(record, { preserve: create ? {} : { name: draft.name, filename: draft.filename }, preservePackageEditor: !create });
+      if (record.code !== draft.code || rulePackageId(record) !== draft.package_id) throw new Error('保存请求已返回，但读回脚本或所属插件与本次内容不同。草稿已保留，请检查版本冲突。');
+      if (create || assignmentChanged) {
+        const settings = await readPackageSettings(rulePackageId(record));
+        state.packageSettings = settings.value; state.packageEditorError = settings.error;
+      }
+      applyPlugin(record, { preserve: create ? {} : { name: draft.name, filename: draft.filename }, preservePackageEditor: !create && !assignmentChanged });
       await loadResource('plugins', { strict: true });
       toast(pluginDirty() ? `脚本已保存为规则版本 v${record.version}；名称或文件名尚未应用时，请使用「应用重命名」；包设置需独立保存。` : `规则脚本已保存 · 规则版本 v${record.version}。`);
     } finally { lockPlugin(false); }
@@ -1624,7 +1641,7 @@
       await api(`/plugins/${encodeURIComponent(id)}/rename`, { method: 'POST', body: { name: draft.name, filename: draft.filename } });
       const record = pluginRecord(await api(`/plugins/${encodeURIComponent(id)}`), id);
       if (record.name !== draft.name || record.filename !== draft.filename) throw new Error('重命名后的读回值不一致，请刷新确认；当前脚本草稿仍保留。');
-      applyPlugin(record, { preserve: { code: draft.code }, preservePackageEditor: true });
+      applyPlugin(record, { preserve: { code: draft.code, package_id: draft.package_id }, preservePackageEditor: true });
       await loadResource('plugins', { strict: true });
       toast(pluginDirty() ? '已应用重命名，稳定 ID 不变；脚本或包设置的未保存内容仍保留，请分别保存。' : '已应用重命名，稳定 ID 不变。');
     } finally { lockPlugin(false); }
@@ -1634,8 +1651,8 @@
     if (!state.plugin || !confirmPluginLoss('确定放弃未保存的脚本、名称、文件名和插件包设置？')) return;
     if (state.plugin.isNew) { state.plugin = null; $('plugin-editor').hidden = true; $('plugin-empty').hidden = false; updatePluginDirty(); renderPlugins(); return; }
     const id = state.plugin.record.id;
-    const [pluginBody, settingsResult] = await Promise.all([api(`/plugins/${encodeURIComponent(id)}`), readPackageSettings(id)]);
-    const record = pluginRecord(pluginBody, id);
+    const record = pluginRecord(await api(`/plugins/${encodeURIComponent(id)}`), id);
+    const settingsResult = await readPackageSettings(rulePackageId(record));
     state.packageSettings = settingsResult.value; state.packageEditorError = settingsResult.error;
     applyPlugin(record); formError('plugin-error', ''); toast('已重新读取保存的规则版本和插件包设置。');
   }

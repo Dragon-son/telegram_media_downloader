@@ -218,7 +218,7 @@ class OrganizerEngine:
         self.state_dir = absolute_path(state_dir)
         self.timeout = float(timeout)
         from .packages import PackageCatalog
-        self.packages = packages if packages is not None else PackageCatalog()
+        self.packages = (packages if packages is not None else PackageCatalog()).for_state(self.state_dir)
         self.plugins = PluginRegistry(self.state_dir, catalog=self.packages)
 
     def _execution_input(self, plugin_id, message, options):
@@ -227,7 +227,9 @@ class OrganizerEngine:
             raise OrganizerError("Options must be a JSON object")
         options = _clean_options(options or {})
         snapshot = self.plugins.resolve(plugin_id, options.pop("plugin_version", None))
-        package = self.packages.get(plugin_id)
+        # A historical unbound snapshot keeps its original execution contract;
+        # attaching its display owner must not inject new execution defaults.
+        package = self.packages.get(snapshot.get('package_id', plugin_id))
         if package:
             validator = getattr(package.hooks, 'validate_options', None)
             if callable(validator):
@@ -268,8 +270,11 @@ class OrganizerEngine:
 
     def preview(self, plugin_id, message, options=None):
         snapshot, _message_value, metadata, items, required = self._prepare(plugin_id, message, options)
-        return {"metadata": metadata, "items": items, "required_media": required,
-                "plugin_id": plugin_id, "plugin_version": snapshot["version"]}
+        result = {"metadata": metadata, "items": items, "required_media": required,
+                  "plugin_id": plugin_id, "plugin_version": snapshot["version"]}
+        if snapshot.get('package_id'):
+            result['package_id'] = snapshot['package_id']
+        return result
 
     def organize(self, plugin_id, message, media_paths, output_dir, options=None):
         try:
@@ -426,6 +431,8 @@ class OrganizerEngine:
         fs.mkdir(stage + "/new")
         fs.mkdir(stage + "/old")
         manifest = {"plugin_id": snapshot["id"], "plugin_version": snapshot["version"], "metadata": metadata, "source": message, "items": [], "_txn": transaction}
+        if snapshot.get('package_id'):
+            manifest['package_id'] = snapshot['package_id']
         if previous and previous.get("_deleted"):
             manifest["_deleted"] = previous["_deleted"]
         journal_written = False

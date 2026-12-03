@@ -220,6 +220,7 @@ class ConfigStore:
         self.state_dir = Path(state_dir).absolute() if state_dir else self.path.parent
         self.packages = packages if packages is not None else PackageCatalog()
         self.plugin_state_dir = Path(plugin_state_dir).absolute() if plugin_state_dir else self.state_dir / 'organizer-state'
+        self.packages = self.packages.for_state(self.plugin_state_dir)
         self.lock_path = self.path.with_name(self.path.name + '.organizer.lock')
         try:
             from ruamel.yaml import YAML

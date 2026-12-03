@@ -16,6 +16,7 @@ from .packages import PackageCatalog, PluginData
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 _VERSION_FILE = re.compile(r"[1-9][0-9]*\.json\Z")
+_UNSET = object()
 
 
 def _identifier(value):
@@ -73,7 +74,7 @@ def _read_snapshot(fs, path, plugin_id, version):
 class PluginRegistry:
     def __init__(self, state_dir, catalog=None):
         self.state_dir = state_dir
-        self.catalog = catalog if catalog is not None else PackageCatalog()
+        self.catalog = (catalog if catalog is not None else PackageCatalog()).for_state(state_dir)
         try:
             with SecureFS(state_dir) as fs, fs.lock("data/plugins/.registry.lock"):
                 self._migrate_legacy(fs)
@@ -338,11 +339,30 @@ class PluginRegistry:
             if self._load(fs, plugin_id)["plugins"].get(plugin_id) != record:
                 raise OrganizerError("Package default rule registry readback failed")
 
-    def _revise(self, fs, index, plugin_id, name, filename, code):
+    def _package_assignment(self, plugin_id, old, package_id):
+        current = old.get('package_id') if old else None
+        if current is None and (old is None or 'package_id' not in old) and self.catalog.get(plugin_id) is not None:
+            current = plugin_id
+        if package_id is _UNSET:
+            return current
+        if package_id is not None:
+            _identifier(package_id)
+            if self.catalog.get(package_id) is None:
+                raise OrganizerError("Unknown rule package ID")
+        if current is not None and package_id != current:
+            raise OrganizerError("Rule package ownership is immutable")
+        return package_id
+
+    def _describe(self, current):
+        return dict(current, package_id=self.catalog.rule_owner(current['id']),
+                    supports_match=supports_match(current['code']))
+
+    def _revise(self, fs, index, plugin_id, name, filename, code, package_id=_UNSET):
         plugin_id = _identifier(plugin_id)
         name = _name(name)
         filename = _filename(filename)
         old = index["plugins"].get(plugin_id)
+        package_id = self._package_assignment(plugin_id, old, package_id)
         self._checked(code)
         history_dir = _versions_path(plugin_id)
         fs.mkdir(history_dir)
@@ -351,6 +371,9 @@ class PluginRegistry:
         stamp = datetime.now(timezone.utc).isoformat()
         digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
         summary = {"version": version, "name": name, "filename": filename, "created_at": stamp, "sha256": digest}
+        # Explicit null freezes an intentionally unbound rule, including when
+        # a same-named package is installed on a later restart.
+        summary['package_id'] = package_id
         snapshot = {"id": plugin_id, **summary, "code": code}
         path = _script_path(plugin_id, filename)
         if (old is None or old["filename"] != filename) and fs.exists(path):
@@ -360,11 +383,12 @@ class PluginRegistry:
         record = {"id": plugin_id, "name": name, "filename": filename, "version": version,
                   "sha256": digest, "updated_at": stamp,
                   "versions": (old["versions"] if old else []) + [summary]}
+        record['package_id'] = package_id
         index["plugins"][plugin_id] = record
         self._save(fs, plugin_id, index)
         if old and old["filename"] != filename:
             fs.unlink(_script_path(plugin_id, old["filename"]))
-        return {**record, "code": code, "supports_match": supports_match(code)}
+        return self._describe({**record, "code": code})
 
     def _sync(self, fs, index, plugin_id):
         record = self._record(index, plugin_id)
@@ -398,8 +422,8 @@ class PluginRegistry:
                 for plugin_id in self._registered_ids(fs):
                     index = self._load(fs, plugin_id)
                     current = self._sync(fs, index, plugin_id)
-                    result.append(dict({key: value for key, value in current.items() if key != "code"},
-                                       supports_match=supports_match(current["code"])))
+                    described = self._describe(current)
+                    result.append({key: value for key, value in described.items() if key != "code"})
                 return sorted(result, key=lambda item: item["id"])
         except (OSError, UnicodeError) as error:
             raise OrganizerError("Unable to read safe plugin storage") from error
@@ -408,11 +432,11 @@ class PluginRegistry:
         try:
             with SecureFS(self.state_dir) as fs, fs.lock("data/plugins/.registry.lock"):
                 current = self._sync(fs, self._load(fs, plugin_id), plugin_id)
-                return dict(current, supports_match=supports_match(current["code"]))
+                return self._describe(current)
         except (OSError, UnicodeError) as error:
             raise OrganizerError("Unable to read safe plugin script") from error
 
-    def create(self, plugin_id, name, filename, code):
+    def create(self, plugin_id, name, filename, code, *, package_id=_UNSET):
         _identifier(plugin_id)
         _name(name)
         _filename(filename)
@@ -425,12 +449,14 @@ class PluginRegistry:
                 package = self.catalog.get(plugin_id)
                 data = package.data(self.state_dir) if package is not None else PluginData(self.state_dir, plugin_id)
                 data.ensure()
-                return self._revise(fs, index, plugin_id, name, filename, code)
+                return self._revise(fs, index, plugin_id, name, filename, code, package_id=package_id)
         except OSError as error:
             raise OrganizerError("Unable to create safe plugin script") from error
 
-    def update(self, plugin_id, code, name=None, filename=None, expected_version=None):
+    def update(self, plugin_id, code, name=None, filename=None, expected_version=None, *, package_id=_UNSET):
         self._checked(code)
+        if package_id is not _UNSET and expected_version is None:
+            raise VersionConflictError("Rule package assignment requires expected_version")
         if name is not None:
             _name(name)
         if filename is not None:
@@ -451,7 +477,7 @@ class PluginRegistry:
                     record = index["plugins"][plugin_id]
                 return self._revise(fs, index, plugin_id,
                                     name if name is not None else record["name"],
-                                    filename if filename is not None else record["filename"], code)
+                                    filename if filename is not None else record["filename"], code, package_id=package_id)
         except (OSError, UnicodeError) as error:
             raise OrganizerError("Unable to update safe plugin script") from error
 

@@ -82,7 +82,7 @@ def plan(message, parsed, options):
 
 ## 4. 归档展示与产物归属
 
-- 归档条目以稳定 `plugin_id` 选择展示模块；不要根据标题、目录名或字段形状猜所属插件。API 同时提供 `plugin_version` 和 `plugin_data`，历史任务/归档仍按其实际版本展示。
+- 一份受信任插件包可以拥有多条独立规则。创建或关联工作规则时显式提交 `package_id`；规则的稳定执行 ID、固定版本和来源去重身份保持独立。归档 API 的 `plugin_id` 表示解析后的展示包，另提供 `rule_id`、`rule_name`、`plugin_version` 和 `plugin_data`。不根据标题、目录名或字段形状猜所属插件；旧快照不被改写，已有归档可通过明确关联恢复展示。
 - 受信任插件包放在 `plugins/<plugin-id>/`，通过 `manifest.json` 声明后端、schema、配置字段及前端资源。卡片模块放在包的 `archive-card/`，编辑扩展放在 `editor/`，由宿主按清单动态加载，不再修改公共 HTML 硬编码 Emby 资源。卡片注册 `renderCard(item, context)` 和 `renderDetail(item, context)`；卡片函数返回一个 DOM 元素，详情返回 `{kicker, title, nodes}`。
 - `context.ui` 提供安全 DOM 与 URL 助手；`context.actions` 提供通用归档动作与删除能力。反应计数格式、刷新动作及其展示由插件拥有。插件决定卡片和详情的内容、顺序与布局，并通过自己的 schema/migrations 兼容历史负载；宿主负责插件查找、分页、认证以及稳定归档身份和安全操作。
 - 前端模块是随程序部署的受信任代码，不是 state_dir 中可编辑的 Python 规则；绝不把用户规则代码当 JavaScript 执行。未知插件只显示通用不可用提示并保留安全操作入口。

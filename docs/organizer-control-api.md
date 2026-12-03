@@ -28,6 +28,12 @@ app = create_app(service)
 - `merge_runtime(snapshot: dict) -> dict`：**只合并现存频道的运行时字段** `last_read_message_id/ids_to_retry`；单调推进游标，不恢复网页已删除频道，也不覆盖网页规则/设置。返回最新原始配置。
 - `secret_values() -> list[str]`：仅供内部日志脱敏。
 
+## 规则与所属插件
+
+`POST /api/organizer/plugins` 可显式提交已安装插件包的 `package_id`。`PUT /api/organizer/plugins/<rule-id>` 可为未关联规则提交 `package_id`、脚本与当前 `expected_version`，追加一个规则版本；已关联规则不可清空归属或改绑。GET 读回及规则列表公开 `package_id`，但保留规则自己的 `id`、文件名与版本。
+
+作业和引擎的兼容字段 `plugin_id` 继续表示执行规则，不能替换为包 ID；新版本快照与引擎结果另外固定 `package_id`。归档 API 的 `plugin_id` 供包展示与动作查找，`rule_id` / `rule_name` 标识实际规则；历史记录通过显式关联兼容读取，不改任务、目录、去重 key 或既有归档 ID。频道参数和包设置使用同一归属，未知或冲突归属不回退其他包。
+
 ## 有序首命中路由
 
 频道新增 `routing_mode: single|first_match` 和 `organizer_rules`（最多 8 项，每项为稳定 id、plugin_id、enabled、authors、plugin_options）。旧 organizer/authors/plugin_options 保持首项兼容投影；旧单规则读取规范化不改写配置。first_match 全部停用或未匹配时不普通下载，已识别规则拒绝时不尝试下一条。

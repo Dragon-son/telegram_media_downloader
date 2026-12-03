@@ -237,13 +237,14 @@ class PluginPackage:
 class PackageCatalog:
     """Discover plugin manifests and resolve ownership without host special cases."""
 
-    def __init__(self, root=None):
+    def __init__(self, root=None, *, rule_state_dir=None):
         if root is None:
             root = Path(__file__).resolve().parents[1] / "plugins"
         self.root = Path(absolute_path(root))
         if self.root.is_symlink():
             raise OrganizerError("Plugin package root cannot be a symlink")
         self._packages = None
+        self.rule_state_dir = absolute_path(rule_state_dir) if rule_state_dir is not None else None
 
     def _discover(self):
         packages = {}
@@ -288,7 +289,62 @@ class PackageCatalog:
     def list(self) -> list[dict]:
         return [self._by_id[plugin_id].describe() for plugin_id in sorted(self._by_id)]
 
-    def owner(self, result, job=None):
+    def for_state(self, state_dir):
+        """Share trusted packages, but never leak a rule binding across states."""
+        catalog = PackageCatalog(self.root, rule_state_dir=state_dir)
+        catalog._packages = self._by_id
+        return catalog
+
+    def rule_owner(self, rule_id):
+        """Read an explicit trusted registry association; never inspect rule code."""
+        if not isinstance(rule_id, str) or not _IDENTIFIER.fullmatch(rule_id):
+            return None
+        if self.rule_state_dir is not None:
+            try:
+                with SecureFS(self.rule_state_dir, create=False) as fs:
+                    index = fs.read_json('data/plugins/' + rule_id + '/state/registry.json', None)
+                if index is not None:
+                    record = index.get('plugins', {}).get(rule_id) if isinstance(index, dict) and index.get('schema') == 1 else None
+                    if not isinstance(record, dict) or record.get('id') != rule_id:
+                        return None
+                    if 'package_id' in record:
+                        owner = record['package_id']
+                        if not isinstance(owner, str) or not self.get(owner):
+                            return None
+                        # Native package IDs cannot be aliased to another owner.
+                        return owner if self.get(rule_id) is None or owner == rule_id else None
+            except FileNotFoundError:
+                pass  # A fresh, not-yet-created state still supports native IDs.
+            except (OSError, ValueError, TypeError, AttributeError):
+                return None
+        return rule_id if self.get(rule_id) is not None else None
+
+    def rule_info(self, rule_id, version=None):
+        """Expose labels from registry metadata without executing/editing code."""
+        if not isinstance(rule_id, str) or not _IDENTIFIER.fullmatch(rule_id) or self.rule_state_dir is None:
+            return {}
+        try:
+            with SecureFS(self.rule_state_dir, create=False) as fs:
+                index = fs.read_json('data/plugins/' + rule_id + '/state/registry.json', None)
+            if not isinstance(index, dict) or index.get('schema') != 1:
+                return {}
+            record = index.get('plugins', {}).get(rule_id)
+            if not isinstance(record, dict) or record.get('id') != rule_id:
+                return {}
+            label = record
+            if version is not None:
+                label = next((item for item in record.get('versions', [])
+                              if isinstance(item, dict) and item.get('version') == version), {})
+            name = label.get('name')
+            return {'name': name} if isinstance(name, str) and len(name.encode('utf-8')) <= 512 else {}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}
+
+    def for_rule(self, rule_id):
+        owner = self.rule_owner(rule_id)
+        return self.get(owner) if owner else None
+
+    def owner(self, result, job=None, *, resolve_rules=True):
         """Resolve explicit ownership, then a declared legacy owner.
 
         An explicit malformed or unknown ID is never converted to a package
@@ -297,9 +353,20 @@ class PackageCatalog:
         for source in (result, job):
             if isinstance(source, dict) and "plugin_id" in source:
                 value = source.get("plugin_id")
-                if isinstance(value, str) and _IDENTIFIER.fullmatch(value) and value in self._by_id:
-                    return value
-                return None
+                if not isinstance(value, str) or not _IDENTIFIER.fullmatch(value):
+                    return None
+                # The old direct-ID calculation remains available exclusively
+                # for stable archive identity, independent of display binding.
+                if not resolve_rules:
+                    return value if self.get(value) is not None else None
+                owner = self.rule_owner(value)
+                for frozen in (result, job):
+                    if isinstance(frozen, dict) and 'package_id' in frozen:
+                        if not isinstance(frozen['package_id'], str) or frozen['package_id'] != owner:
+                            return None
+                return owner
+        if resolve_rules and any(isinstance(source, dict) and 'package_id' in source for source in (result, job)):
+            return None
         for plugin_id, package in self._by_id.items():
             if package.manifest.get("legacy_owner") is True:
                 return plugin_id

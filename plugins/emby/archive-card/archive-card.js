@@ -70,6 +70,7 @@
       ui.el('h3', '', title),
       ui.el('p', 'archive-author emby-archive-author', ui.text(field(item, 'author'), '未报告作者')),
     );
+    if (item.rule_id) copy.append(ui.el('p', 'field-help archive-rule', `规则：${ui.text(item.rule_name || item.rule_id)} · v${ui.text(item.plugin_version)}`));
     if (field(item, 'plot')) copy.append(ui.el('p', 'archive-plot emby-archive-plot', field(item, 'plot')));
     copy.append(ui.button('作品详情 →', null, () => actions.openDetail(item), 'text-link'));
     // The provider owns the reaction row placement and presentation; the host
@@ -98,6 +99,7 @@
       ['消息链接', sourceMessageLink(item, ui)],
       ['归档 ID', item.archive_id],
     ];
+    if (item.rule_id) fields.push(['整理规则', ui.text(item.rule_name || item.rule_id)]);
     if (item.plugin_version !== null && item.plugin_version !== undefined) {
       fields.push(['整理规则版本', `v${item.plugin_version}`]);
     }

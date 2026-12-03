@@ -38,7 +38,7 @@ def bounded_options(options):
 
 
 def fields(identifier, catalog=None):
-    package = _catalog(catalog).get(identifier) if identifier else None
+    package = _catalog(catalog).for_rule(identifier) if identifier else None
     values = package.manifest.get('channel_fields', []) if package else []
     return [field for field in values if isinstance(field, dict) and isinstance(field.get('key'), str)]
 
@@ -60,7 +60,7 @@ def aliases(identifier, options, catalog=None):
 
 def validate_options(identifier, options, catalog=None):
     clean = bounded_options(options)
-    package = _catalog(catalog).get(identifier) if identifier else None
+    package = _catalog(catalog).for_rule(identifier) if identifier else None
     if not package:
         return clean
     validator = getattr(package.hooks, 'validate_options', None)
@@ -82,7 +82,7 @@ def channel_options(channel, catalog=None, state_dir=None):
     identifier = channel.get('organizer') or ''
     if not identifier:
         return {}
-    package = catalog.get(identifier)
+    package = catalog.for_rule(identifier)
     explicit = bounded_options(channel.get('plugin_options') or {})
     defaults = {}
     if package and state_dir is not None:
