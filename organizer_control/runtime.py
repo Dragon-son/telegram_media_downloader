@@ -20,6 +20,8 @@ from types import SimpleNamespace
 from .errors import ConflictError, NotFoundError, UnavailableError, ValidationError
 from .queue_groups import group_downloads
 from .plugin_options import channel_options, aliases, canonical_policy, bounded_options, snapshot_options
+from . import routing
+from organizer.errors import RuleMatchSkip
 
 # Bound hot-poll enrichment independently of the (potentially very large)
 # archive. The status/seq index makes each active lookup bounded; seq handles
@@ -79,6 +81,10 @@ def _safe_policy(channel, catalog=None, *, plugin_options=_UNSET):
                    else bounded_options(plugin_options))
         policy["plugin_options"] = options
         policy.update(aliases(policy["organizer"], options, catalog))
+    if channel.get('routing_mode') == 'first_match':
+        policy.update(routing.configuration(channel, catalog, frozen=True))
+        if channel.get('rule_id'):
+            policy['rule_id'] = channel['rule_id']
     return policy
 
 
@@ -168,6 +174,8 @@ class OrganizerRuntimeService:
     def enqueue_backfill(self, channel_id, spec):
         channel = _with_binding(self.get_channel(channel_id), self.job_store)
         self._check_channel(channel)
+        if channel.get('routing_mode') == 'first_match':
+            channel = routing.freeze(channel, self.engine, self.packages)
         normalized = _validate_backfill_spec(spec)
         plugin_id = str(channel.get("organizer") or "") or None
         snapshot = _safe_policy(channel, self.packages)
@@ -986,6 +994,7 @@ class TelegramRuntime:
                 date_start=spec.get("date_start"), date_end=spec.get("date_end"),
                 expected_plugin_id=job.get("plugin_id"), plugin_version=job.get("plugin_version"),
                 plugin_options=plugin_options,
+                routing_policy=job.get('snapshot') or {},
             )
             self._assert_current_channel(self._find_channel(channel["id"]), job)
             cursor = page_end
@@ -1064,7 +1073,7 @@ class TelegramRuntime:
         return collected
 
     async def _scan_id_range(self, channel, start_id, end_id, cursor_key, *, date_start=None, date_end=None,
-                             expected_plugin_id=_UNSET, plugin_version=_UNSET, plugin_options=_UNSET):
+                             expected_plugin_id=_UNSET, plugin_version=_UNSET, plugin_options=_UNSET, routing_policy=None):
         if _numeric_chat_id(channel["chat_id"]) is None:
             channel = await self._resolve_channel(channel)
         cursor = start_id - 1
@@ -1091,11 +1100,17 @@ class TelegramRuntime:
                     raise _PolicySkip("频道已停用")
                 if str(cursor_key) in (str(current["id"]), self._source_cursor_key(channel)) and not current.get("listen"):
                     raise _PolicySkip("频道监听已停用")
-                if expected_plugin_id is not _UNSET and _normalized_plugin(current) != (expected_plugin_id or None):
+                if ((routing_policy or {}).get('routing_mode') != 'first_match'
+                        and expected_plugin_id is not _UNSET and _normalized_plugin(current) != (expected_plugin_id or None)):
                     raise _PolicySkip("频道整理插件已变更")
                 if current.get("organizer"):
+                    candidate = dict(current)
+                    if routing_policy is not None:
+                        candidate.update({key: routing_policy[key] for key in
+                                          ('routing_mode', 'organizer_rules', 'organizer', 'authors', 'plugin_options',
+                                           'download_filter', 'media_types', 'output_dir') if key in routing_policy})
                     records.append(await self._safe_message_record(
-                        current, message, date_start=date_start, date_end=date_end,
+                        candidate, message, date_start=date_start, date_end=date_end,
                         plugin_version=plugin_version, plugin_options=plugin_options))
                 else:
                     records.append(await self._safe_legacy_record(
@@ -1110,6 +1125,9 @@ class TelegramRuntime:
 
     async def _safe_message_record(self, channel, message, *, date_start=None, date_end=None,
                                    plugin_version=_UNSET, plugin_options=_UNSET):
+        if (channel.get('routing_mode') == 'first_match'
+                or channel.get('organizer_rules') and channel['organizer_rules'][0].get('enabled') is False):
+            return await self._routed_message_record(channel, message, date_start=date_start, date_end=date_end)
         # Freeze once before parsing. The failure path must retain the same
         # options/version even if a channel edit happens during engine work.
         plugin_options = (channel_options(channel, self.packages) if plugin_options is _UNSET
@@ -1119,6 +1137,16 @@ class TelegramRuntime:
         try:
             record = await self._message_record(channel, message, date_start=date_start, date_end=date_end,
                                                 plugin_version=plugin_version, plugin_options=plugin_options)
+        except RuleMatchSkip as exc:
+            group = await self._complete_group(channel['chat_id'], message)
+            payload = _serialize_group(group, channel['chat_id'])
+            record = dict(kind='telegram_message', channel_id=channel['id'],
+                          payload=dict(stage='skipped', message=payload, decision=exc.decision,
+                                       media_message_ids=[int(item['id']) for item in payload['media']]),
+                          source={key: payload.get(key) for key in ('chat_id', 'message_id', 'media_group_id')},
+                          snapshot=_safe_policy(channel, self.packages, plugin_options=plugin_options),
+                          plugin_id=channel['organizer'], plugin_version=plugin_version,
+                          status='skipped', step='rule_' + exc.status)
         except (UnavailableError, _PolicySkip):
             # Especially, never fall back to a partial album if get_media_group fails.
             raise
@@ -1141,6 +1169,47 @@ class TelegramRuntime:
                 "plugin_version": version, "status": "failed", "step": "parse_failed",
             }
 
+        return self._source_revision(record)
+
+    async def _routed_message_record(self, channel, message, *, date_start=None, date_end=None):
+        # Freeze all versions/options before awaiting metadata or a worker.
+        frozen = routing.freeze(channel, self.service.engine, self.packages)
+        group = await self._complete_group(channel['chat_id'], message)
+        current = self._current_channel(frozen)
+        payload = _serialize_group(group, channel['chat_id'])
+        snapshot = _safe_policy(frozen, self.packages)
+        record = dict(kind='telegram_message', channel_id=channel['id'],
+                      source={key: payload.get(key) for key in ('chat_id', 'chat_title', 'message_id', 'media_group_id')},
+                      snapshot=snapshot, plugin_id=None, plugin_version=None,
+                      payload=dict(stage='download', message=payload,
+                                   media_message_ids=[int(entry['id']) for entry in payload['media']]),
+                      status='queued', step='waiting_connection')
+        try:
+            if not _date_matches(payload.get('date'), date_start, date_end):
+                decision = dict(status='filtered', reason='date_filtered', trace=[])
+            elif not payload['media'] and not (self.legacy_app is not None and getattr(self.legacy_app, 'enable_download_txt', False) and payload.get('caption')):
+                decision = dict(status='filtered', reason='no_supported_media', trace=[])
+            elif not self._download_filter_accepts(frozen, payload) or not self._download_filter_accepts(current, payload):
+                decision = dict(status='filtered', reason='download_filter', trace=[])
+            else:
+                decision = await self._call_engine('_routing_select', frozen, payload)
+            record['payload']['decision'] = decision
+            if decision.get('rule_id'):
+                selected = next(rule for rule in frozen['organizer_rules'] if rule['id'] == decision['rule_id'])
+                record.update(plugin_id=selected['plugin_id'], plugin_version=selected['plugin_version'])
+                snapshot.update(rule_id=selected['id'], organizer=selected['plugin_id'],
+                                authors=selected['authors'], plugin_options=selected['plugin_options'],
+                                organizer_rules=[selected])
+            if decision['status'] != 'matched':
+                record.update(status='skipped', step='route_' + decision['status'])
+                record['payload'].update(stage='skipped', skip_reason=decision.get('reason', ''))
+            else:
+                self._assert_current_channel(self._find_channel(channel['id']), record)
+        except (UnavailableError, _PolicySkip):
+            raise
+        except Exception as exc:
+            record.update(status='failed', step='routing_failed')
+            record['payload'].update(parse_failed=True, routing_error=type(exc).__name__)
         return self._source_revision(record)
 
     def _source_revision(self, record):
@@ -1210,6 +1279,7 @@ class TelegramRuntime:
     async def _message_record(self, channel, message, *, date_start=None, date_end=None,
                               plugin_version=_UNSET, plugin_options=_UNSET):
         expected_plugin = _normalized_plugin(channel)
+        pinned_channel = dict(channel)
         group = await self._complete_group(channel["chat_id"], message)
         channel = self._current_channel(channel)
         if not channel.get("enabled", True) or _normalized_plugin(channel) != expected_plugin:
@@ -1220,7 +1290,7 @@ class TelegramRuntime:
             raise ValidationError("频道未启用整理插件")
         version = (_plugin_version(getattr(self.service, "engine", None), plugin_id)
                    if plugin_version is _UNSET else plugin_version)
-        snapshot = _safe_policy(channel, self.packages, plugin_options=plugin_options)
+        snapshot = _safe_policy(pinned_channel, self.packages, plugin_options=plugin_options)
         source = {
             "chat_id": payload["chat_id"],
             "chat_title": payload.get("chat_title", ""),
@@ -1247,13 +1317,19 @@ class TelegramRuntime:
                 "plugin_id": plugin_id, "plugin_version": version,
                 "status": "skipped", "step": "no_supported_media",
             }
-        options = _preview_options(payload, version, snapshot.get("plugin_options", {}))
+        if not self._download_filter_accepts(snapshot, payload) or not self._download_filter_accepts(channel, payload):
+            record_payload.update(stage='skipped', skip_reason='download_filter')
+            return dict(kind='telegram_message', channel_id=channel['id'], payload=record_payload,
+                        source=source, snapshot=snapshot, plugin_id=plugin_id, plugin_version=version,
+                        status='skipped', step='download_filter')
+        options = _preview_options(payload, version, snapshot.get("plugin_options", {}), snapshot.get('authors', []))
         preview = await self._call_engine("preview", plugin_id, payload, options)
         self._current_channel(channel)
         metadata = preview.get("metadata", {}) if isinstance(preview, dict) else {}
         author = str(metadata.get("author") or "").strip().lstrip("#").strip()
         allowed = [str(value).strip().lstrip("#").strip() for value in (channel.get("authors") or [])]
-        accepted = not allowed or author in allowed
+        pinned_allowed = [str(value).strip().lstrip("#").strip() for value in (snapshot.get('authors') or [])]
+        accepted = (not allowed or author in allowed) and (not pinned_allowed or author in pinned_allowed)
         if accepted and not self._download_filter_accepts(channel, payload):
             accepted = False
             record_payload.update({"stage": "skipped", "skip_reason": "download_filter"})
@@ -1293,31 +1369,7 @@ class TelegramRuntime:
                 "status": "queued", "step": "waiting_connection"}
 
     def _download_filter_accepts(self, channel, message_payload):
-        expression = str(channel.get("download_filter") or "").strip()
-        if not expression:
-            return True
-        if self.legacy_app is None or not callable(getattr(self.legacy_app, "exec_filter", None)):
-            raise UnavailableError("频道设置了 download_filter，但运行时没有兼容过滤器")
-        try:
-            from utils.meta_data import MetaData
-        except ImportError as exc:
-            raise UnavailableError("无法载入兼容下载过滤器") from exc
-        metadata = MetaData()
-        metadata.message_caption = str(message_payload.get("caption") or "")
-        metadata.message_id = int(message_payload.get("message_id") or 0)
-        metadata.message_date = _parse_datetime(message_payload.get("date"))
-        entries = message_payload.get("media", [])
-        media = entries[0] if entries else {}
-        metadata.media_file_name = str(media.get("file_name") or "")
-        metadata.media_file_size = media.get("size")
-        metadata.media_type = media.get("type")
-        mime = str(media.get("mime_type") or "")
-        metadata.file_extension = mime.split("/", 1)[-1] if "/" in mime else ""
-        filter_channel = SimpleNamespace(download_filter=expression)
-        try:
-            return bool(self.legacy_app.exec_filter(filter_channel, metadata))
-        except Exception:
-            raise ValidationError("频道 download_filter 执行失败，已跳过下载") from None
+        return routing.filter_accepts(channel, message_payload, self.legacy_app)
 
     async def _complete_group(self, chat_id, message):
         self._assert_message_chat(chat_id, [message])
@@ -1401,13 +1453,13 @@ class TelegramRuntime:
         # any download, including retries of a previously failed job.
         version = job.get("plugin_version")
         plugin_options = _job_options(job, self.packages)
-        await self._assert_author_allowed(channel, job.get("plugin_id"), message, version, plugin_options)
+        await self._assert_job_policy(channel, job, message, version, plugin_options)
         self._assert_current_channel(self._find_channel(channel["id"]), job)
         if not self._download_filter_accepts(channel, message):
             await self._update_job(job["id"], status="skipped", step="download_filter", error=None,
                                    result={"reason": "download_filter"})
             return
-        output_dir = str(channel.get("output_dir") or "")
+        output_dir = str((job.get('snapshot') or {}).get('output_dir') or channel.get('output_dir') or '')
         if not output_dir:
             raise ValidationError("频道尚未配置 output_dir")
         if (payload.get("stage") == "metadata_refresh"
@@ -1421,7 +1473,7 @@ class TelegramRuntime:
         media_paths = dict(payload.get("downloaded_media_paths") or {})
         media_ids = [int(value) for value in payload.get("media_message_ids", [])]
         node = self._make_node(message["chat_id"])
-        node.organizer_policy = _safe_policy(channel, self.packages, plugin_options=plugin_options)
+        node.organizer_policy = self._execution_policy(channel, job)
         for index, message_id in enumerate(media_ids):
             key = str(message_id)
             if key in media_paths and Path(media_paths[key]).is_file():
@@ -1433,11 +1485,11 @@ class TelegramRuntime:
                 raise UnavailableError("源消息已不可用，message_id={}".format(message_id))
             channel = self._find_channel(job.get("channel_id"))
             self._assert_current_channel(channel, job)
-            await self._assert_author_allowed(channel, job.get("plugin_id"), message, version, plugin_options)
+            await self._assert_job_policy(channel, job, message, version, plugin_options)
             self._assert_current_channel(self._find_channel(channel["id"]), job)
             if not self._download_filter_accepts(channel, message):
                 raise _PolicySkip("当前下载过滤器拒绝")
-            node.organizer_policy = _safe_policy(channel, self.packages, plugin_options=plugin_options)
+            node.organizer_policy = self._execution_policy(channel, job)
             outcome = self.legacy_download(self.client, source_message[0], node)
             outcome = await outcome if inspect.isawaitable(outcome) else outcome
             self._assert_current_channel(self._find_channel(channel["id"]), job)
@@ -1460,13 +1512,13 @@ class TelegramRuntime:
         channel = self._find_channel(job.get("channel_id"))
         self._assert_current_channel(channel, job)
         plugin_options = _job_options(job, self.packages)
-        await self._assert_author_allowed(channel, job.get("plugin_id"), message, job.get("plugin_version"), plugin_options)
+        await self._assert_job_policy(channel, job, message, job.get("plugin_version"), plugin_options)
         self._assert_current_channel(self._find_channel(channel["id"]), job)
-        output_dir = str(channel.get("output_dir") or "")
+        output_dir = str((job.get('snapshot') or {}).get('output_dir') or channel.get('output_dir') or '')
         if not output_dir:
             raise ValidationError("频道尚未配置 output_dir")
         media_paths = payload.get("media_paths") or {}
-        options = _preview_options(message, job.get("plugin_version"), plugin_options)
+        options = _preview_options(message, job.get("plugin_version"), plugin_options, (job.get('snapshot') or {}).get('authors', []))
         # This durable transition is the cancellation boundary: the API refuses
         # cancellation once atomic archive publication is about to begin.
         await self._update_job(job["id"], status="organizing", step="organizing", progress=0,
@@ -1474,6 +1526,8 @@ class TelegramRuntime:
         try:
             result = await self._call_engine("organize", job["plugin_id"], message,
                                              media_paths, output_dir, options)
+        except RuleMatchSkip as exc:
+            raise _PolicySkip(exc.reason) from None
         except Exception:
             await self._update_job(job["id"], status="failed", step="organizing_failed",
                                    error="整理阶段失败；媒体已下载，可重试整理", payload=payload)
@@ -1485,13 +1539,59 @@ class TelegramRuntime:
     async def _assert_author_allowed(self, channel, plugin_id, message, version, plugin_options=None):
         # Parsing always runs before media download; an empty allowlist accepts
         # every successfully parsed author, it does not skip plugin validation.
-        preview = await self._call_engine(
-            "preview", plugin_id, message, _preview_options(message, version, plugin_options))
+        try:
+            preview = await self._call_engine(
+                "preview", plugin_id, message, _preview_options(message, version, plugin_options, channel.get('authors', [])))
+        except RuleMatchSkip as exc:
+            raise _PolicySkip(exc.reason) from None
         metadata = preview.get("metadata", {}) if isinstance(preview, dict) else {}
         author = str(metadata.get("author") or "").strip().lstrip("#").strip()
         allowed = [str(value).strip().lstrip("#").strip() for value in (channel.get("authors") or [])]
         if allowed and author not in allowed:
             raise _PolicySkip("作者不在当前允许列表")
+        permitted = channel.get('media_types') or []
+        required = set(preview.get('required_media', [])) if isinstance(preview, dict) else set()
+        if permitted and any(entry['id'] in required and entry['type'] not in permitted for entry in message.get('media', [])):
+            raise _PolicySkip('媒体类型限制排除了规则必需的媒体')
+
+    @staticmethod
+    def _selected_policy(channel, job):
+        snapshot = job.get('snapshot') or {}
+        if snapshot.get('rule_id'):
+            rule = next((rule for rule in channel.get('organizer_rules', [])
+                         if rule.get('id') == snapshot['rule_id'] and rule.get('plugin_id') == job.get('plugin_id')), None)
+            if not rule or not rule.get('enabled', True):
+                raise _PolicySkip('已选规则被移除、替换或停用')
+            return dict(channel, organizer=rule['plugin_id'], authors=rule['authors'], plugin_options=rule['plugin_options'])
+        return channel
+
+    def _execution_policy(self, channel, job):
+        snapshot = dict(job.get('snapshot') or {})
+        selected = self._selected_policy(channel, job)
+        snapshot.setdefault('organizer', job.get('plugin_id') or '')
+        old, new = snapshot.get('media_types') or [], selected.get('media_types') or []
+        if old and new:
+            intersection = [kind for kind in old if kind in new]
+            if not intersection:
+                raise _PolicySkip('当前媒体类型与固定策略不相容')
+            snapshot['media_types'] = intersection
+        elif new:
+            snapshot['media_types'] = new
+        return snapshot
+
+    async def _assert_job_policy(self, channel, job, message, version, plugin_options):
+        self._assert_current_channel(channel, job)
+        snapshot = job.get('snapshot') or {}
+        selected = self._selected_policy(channel, job)
+        await self._assert_author_allowed(snapshot, job.get('plugin_id'), message, version, plugin_options)
+        # Rejection checks retain execution options; edited package parameters
+        # must never leak into an old job's parse/plan or generated artifacts.
+        if (selected.get('authors', []) != snapshot.get('authors', [])
+                or selected.get('media_types', []) != snapshot.get('media_types', [])):
+            await self._assert_author_allowed(selected, job.get('plugin_id'), message, version, plugin_options)
+        for policy in (snapshot, selected):
+            if not self._download_filter_accepts(policy, message):
+                raise _PolicySkip('下载过滤器拒绝（固定或当前策略）')
 
     def _assert_current_channel(self, channel, job):
         payload = (job.get("payload") or {}).get("message") or {}
@@ -1508,6 +1608,22 @@ class TelegramRuntime:
                 raise _SourceChanged
         if not channel.get("enabled", True):
             raise _PolicySkip("频道已停用")
+        if (channel.get('routing_mode', 'single') == 'single' and channel.get('organizer_rules')
+                and channel['organizer_rules'][0].get('enabled') is False):
+            raise _PolicySkip('规则已停用')
+        snapshot = job.get('snapshot') or {}
+        if snapshot.get('routing_mode') == 'first_match':
+            if channel.get('routing_mode') != 'first_match':
+                raise _PolicySkip('频道路由模式已变更')
+            if snapshot.get('rule_id'):
+                self._selected_policy(channel, job)
+            else:
+                current = {(rule['id'], rule['plugin_id']): rule for rule in channel.get('organizer_rules', [])}
+                for rule in snapshot.get('organizer_rules', []):
+                    live = current.get((rule['id'], rule['plugin_id']))
+                    if rule['enabled'] and (not live or not live['enabled']):
+                        raise _PolicySkip('固定路由中的规则已移除或停用')
+            return
         if _normalized_plugin(channel) != (job.get("plugin_id") or None):
             raise _PolicySkip("频道整理插件已变更")
 
@@ -1648,7 +1764,8 @@ class TelegramRuntime:
         engine = getattr(self.service, "engine", None)
         if engine is None:
             raise UnavailableError("Organizer service has no engine")
-        method = getattr(engine, method_name, None)
+        method = ((lambda channel, message: routing.select(engine, channel, message))
+                  if method_name == '_routing_select' else getattr(engine, method_name, None))
         if not callable(method):
             raise UnavailableError("Organizer engine lacks " + method_name)
         # Plugin validation, media I/O and archive writes are synchronous in the
@@ -1844,7 +1961,7 @@ class _ClaimRetry(Exception):
 
 
 
-def _preview_options(message, version, plugin_options=None):
+def _preview_options(message, version, plugin_options=None, authors=None):
     options = {
         "expected_media_count": len(message.get("media", [])),
         "expected_media_ids": [item["id"] for item in message.get("media", [])],
@@ -1852,6 +1969,7 @@ def _preview_options(message, version, plugin_options=None):
     if version is not None:
         options["plugin_version"] = version
     options.update(bounded_options(plugin_options or {}))
+    options['authors'] = list(authors or [])
     return options
 
 

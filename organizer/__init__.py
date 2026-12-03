@@ -2,6 +2,7 @@
 from .engine import OrganizerEngine
 from .errors import (
     OrganizerError,
+    RuleMatchSkip,
     PluginExecutionError,
     PluginNotFoundError,
     PluginTimeoutError,
@@ -11,5 +12,5 @@ from .errors import (
 
 __all__ = [
     "OrganizerEngine", "OrganizerError", "PluginExecutionError", "PluginNotFoundError",
-    "PluginTimeoutError", "PluginValidationError", "VersionConflictError",
+    "PluginTimeoutError", "PluginValidationError", "VersionConflictError", "RuleMatchSkip",
 ]

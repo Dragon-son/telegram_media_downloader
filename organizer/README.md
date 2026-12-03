@@ -8,6 +8,7 @@
 from organizer import OrganizerEngine, OrganizerError
 engine = OrganizerEngine(state_dir)  # 可选 timeout=3.0，范围 0.05..30 秒
 plugins = engine.plugins.list()      # 不含 code；get(id) 含 code
+decision = engine.match("emby", message)  # matched/unmatched/rejected；旧规则 unsupported
 preview = engine.preview("emby", message)
 manifest = engine.organize("emby", message, {"media-id": "/download/video.mp4"}, output_dir,
                            options={"plugin_version": preview["plugin_version"]})
@@ -53,6 +54,10 @@ def plan(message, parsed, options):
 - 核心验证路径、重复/重叠、媒体 ID 与文件尺寸，再执行真实 IO。目录不可嵌套；路径组件上限 240 UTF-8 字节，拒绝 `..`、绝对路径、反斜杠、控制字符、保留 `.organizer*` 名称。
 - `safe_component(value,fallback="untitled",max_bytes=180)` 帮助脚本产生安全 Unicode 目录组件，按字节截断并加摘要防碰撞；`xml_escape(value)` 进行 XML 转义/移除非法 XML 控制字符。
 - `preview.items` 包含声明式相对 directory/files；`organize.items` 包含绝对 `directory`、`relative_directory`、`files`（实际 path/relative_path/size/media_id/role/transfer）。每种 role 自动映射为同名绝对路径，重复 role 为路径列表。因此 emby 得到 `video,poster,nfo,message_txt,message_json`，通用插件可定义 `note,json` 等。
+
+## 显式格式匹配
+
+可选 `match(message, options)` 与 parse 同样接收两个位置参数，只返回有限决定 JSON。多规则首命中仅在 unmatched 后继续；rejected、非法计划、异常和超时不回退。新规则的 preview/organize 也执行同一个门禁，非匹配抛 `RuleMatchSkip`；旧无 match 规则保留单规则语义。插件 get/list 的 supports_match 通过 AST 静态发现。preview 另外返回 required_media，供下载前完整性与媒体类型检查。完整限制与适配层配置见 [多规则路由](../docs/organizer-routing.md)。
 
 ## 执行限制与真实边界
 

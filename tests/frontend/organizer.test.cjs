@@ -1365,3 +1365,96 @@ domTest('rules/settings copy retains generic package extensions and independent 
     assert.deepEqual(f.errors, []);
   } finally { f.dom.window.close(); }
 });
+
+// Append-only routing regressions; all original case bodies remain unchanged.
+async function routingFixture() {
+  const descriptors = ['a', 'b'].map(id => ({ id, name: id.toUpperCase(), api_version: 1, schema_version: 1,
+    assets: { scripts: [], styles: [] }, channel_fields: [{ key: 'prefix', type: 'text', label: 'Output prefix', default: '' }] }));
+  const f = fixture({ hash: '#channels', packageDescriptors: descriptors });
+  for (const plugin of f.server.plugins) plugin.supports_match = true;
+  await waitFor(() => f.byId('channels-list').querySelector('.task-card'));
+  f.byId('page-actions').querySelector('button').click();
+  await waitFor(() => f.byId('channel-dialog').open);
+  return f;
+}
+function changeRouting(f, node, value) { node.value = value; node.dispatchEvent(new f.win.Event('change', { bubbles: true })); }
+function routeCards(f) { return [...f.byId('channel-rules').querySelectorAll('[data-route-card]')]; }
+
+domTest('ordered cards retain stable IDs, author/options drafts, disabled flags and keyboard order across mode switches', async () => {
+  const f = await routingFixture();
+  try {
+    assert.ok(f.byId('channel-routing-mode'));
+    changeRouting(f, f.byId('channel-routing-mode'), 'first_match'); f.byId('channel-add-rule').click();
+    changeRouting(f, routeCards(f)[0].querySelector('[data-route-plugin]'), 'a');
+    let a = routeCards(f)[0];
+    a.querySelector('[data-route-authors]').value = 'Alice'; a.querySelector('[data-channel-field-key="prefix"]').value = 'A draft';
+    const firstId = a.dataset.routeCard;
+    f.byId('channel-add-rule').click();
+    changeRouting(f, routeCards(f)[1].querySelector('[data-route-plugin]'), 'b');
+    let b = routeCards(f)[1];
+    b.querySelector('[data-route-authors]').value = 'Bob'; b.querySelector('[data-channel-field-key="prefix"]').value = 'B draft';
+    b.querySelector('[data-route-enabled]').checked = false;
+    const secondId = b.dataset.routeCard;
+    assert.equal(a.querySelector('[data-route-move="up"]').disabled, true);
+    assert.ok(b.querySelector('[data-route-move="up"]').getAttribute('aria-label'));
+    b.querySelector('[data-route-move="up"]').click();
+    changeRouting(f, f.byId('channel-routing-mode'), 'single'); changeRouting(f, f.byId('channel-routing-mode'), 'first_match');
+    const cards = routeCards(f);
+    assert.equal(cards[0].dataset.routeCard, secondId); assert.equal(cards[1].dataset.routeCard, firstId);
+    assert.equal(cards[0].querySelector('[data-route-authors]').value, 'Bob');
+    assert.equal(cards[0].querySelector('[data-channel-field-key="prefix"]').value, 'B draft');
+    assert.equal(cards[0].querySelector('[data-route-enabled]').checked, false);
+    f.input('channel-chat', '-100321'); f.submit('channel-form');
+    await waitFor(() => !f.byId('channel-dialog').open);
+    const write = f.calls.find(c => c.endpoint === '/channels' && c.method === 'POST');
+    assert.equal(write.body.routing_mode, 'first_match');
+    assert.deepEqual(write.body.organizer_rules.map(r => [r.id, r.plugin_id, r.authors, r.plugin_options, r.enabled]),
+      [[secondId, 'b', ['Bob'], { prefix: 'B draft' }, false], [firstId, 'a', ['Alice'], { prefix: 'A draft' }, true]]);
+    assert.equal(write.body.organizer, 'b'); assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+for (const status of ['matched', 'unmatched', 'rejected', 'filtered']) domTest(`routing preview ${status} is draft-only, CSRF-protected and displays precise decisions`, async () => {
+  const f = await routingFixture();
+  try {
+    changeRouting(f, f.byId('channel-routing-mode'), 'first_match'); f.byId('channel-add-rule').click();
+    changeRouting(f, routeCards(f)[0].querySelector('[data-route-plugin]'), 'a');
+    f.input('channel-chat', '-100321'); f.input('channel-preview-caption', 'synthetic author');
+    f.input('channel-preview-media', '[{"id":"10","type":"video"}]');
+    f.server.overrides.set('POST /routing/preview', () => new Response(JSON.stringify({ status, reason: 'specific decision',
+      plugin_id: 'a', plugin_version: 2, metadata: { author: '<b>Alice</b>' }, trace: [{ plugin_id: 'a', status, reason: 'specific decision' }] }), { status: 200 }));
+    f.byId('channel-route-preview').click();
+    await waitFor(() => f.byId('channel-route-result').textContent.includes('specific decision'));
+    const call = f.calls.find(c => c.endpoint === '/routing/preview');
+    assert.equal(call.options.headers['X-CSRF-Token'], 'fixture-csrf');
+    assert.equal(call.body.channel.routing_mode, 'first_match'); assert.equal(call.body.message.caption, 'synthetic author');
+    assert.equal(Object.hasOwn(call.body, 'code'), false); assert.equal(f.byId('channel-route-result').querySelector('b'), null);
+    assert.equal(f.calls.filter(c => c.method !== 'GET' && c.endpoint !== '/routing/preview').length, 0);
+    assert.match(f.byId('channel-route-result').textContent, new RegExp(status)); assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('routing preview errors remain errors and retain unsaved drafts', async () => {
+  const f = await routingFixture();
+  try {
+    changeRouting(f, f.byId('channel-routing-mode'), 'first_match'); f.byId('channel-add-rule').click();
+    const original = routeCards(f)[0].dataset.routeCard; routeCards(f)[0].querySelector('[data-route-authors]').value = 'unsaved author';
+    f.server.overrides.set('POST /routing/preview', () => new Response('{"error":"worker timeout"}', { status: 503 }));
+    f.byId('channel-route-preview').click(); await waitFor(() => !f.byId('channel-error').hidden);
+    assert.match(f.byId('channel-error').textContent, /worker timeout/); assert.doesNotMatch(f.byId('channel-route-result').textContent, /unmatched/);
+    assert.equal(routeCards(f)[0].dataset.routeCard, original); assert.equal(routeCards(f)[0].querySelector('[data-route-authors]').value, 'unsaved author');
+    assert.equal(f.byId('channel-route-preview').disabled, false);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('empty routing cannot save and rule removal has no implicit ordinary-download fallback', async () => {
+  const f = await routingFixture();
+  try {
+    changeRouting(f, f.byId('channel-routing-mode'), 'first_match'); f.input('channel-chat', '-100321'); f.submit('channel-form');
+    await waitFor(() => !f.byId('channel-error').hidden); assert.match(f.byId('channel-error').textContent, /规则/);
+    assert.equal(f.calls.some(c => c.method === 'POST' && c.endpoint === '/channels'), false);
+    f.byId('channel-add-rule').click(); routeCards(f)[0].querySelector('[data-route-remove]').click();
+    assert.equal(routeCards(f).length, 0); assert.equal(f.byId('channel-routing-mode').value, 'first_match');
+    assert.match(f.byId('channel-rules-help').textContent, /全部|未匹配/);
+  } finally { f.dom.window.close(); }
+});

@@ -10,7 +10,7 @@ import re
 from datetime import datetime, timezone
 
 from ._filesystem import SecureFS, validate_relative
-from ._policy import validate_code
+from ._policy import validate_code, supports_match
 from .errors import OrganizerError, PluginNotFoundError, PluginValidationError, VersionConflictError
 from .packages import PackageCatalog, PluginData
 
@@ -364,7 +364,7 @@ class PluginRegistry:
         self._save(fs, plugin_id, index)
         if old and old["filename"] != filename:
             fs.unlink(_script_path(plugin_id, old["filename"]))
-        return {**record, "code": code}
+        return {**record, "code": code, "supports_match": supports_match(code)}
 
     def _sync(self, fs, index, plugin_id):
         record = self._record(index, plugin_id)
@@ -398,7 +398,8 @@ class PluginRegistry:
                 for plugin_id in self._registered_ids(fs):
                     index = self._load(fs, plugin_id)
                     current = self._sync(fs, index, plugin_id)
-                    result.append({key: value for key, value in current.items() if key != "code"})
+                    result.append(dict({key: value for key, value in current.items() if key != "code"},
+                                       supports_match=supports_match(current["code"])))
                 return sorted(result, key=lambda item: item["id"])
         except (OSError, UnicodeError) as error:
             raise OrganizerError("Unable to read safe plugin storage") from error
@@ -406,7 +407,8 @@ class PluginRegistry:
     def get(self, plugin_id):
         try:
             with SecureFS(self.state_dir) as fs, fs.lock("data/plugins/.registry.lock"):
-                return self._sync(fs, self._load(fs, plugin_id), plugin_id)
+                current = self._sync(fs, self._load(fs, plugin_id), plugin_id)
+                return dict(current, supports_match=supports_match(current["code"]))
         except (OSError, UnicodeError) as error:
             raise OrganizerError("Unable to read safe plugin script") from error
 

@@ -138,7 +138,7 @@ class ItemDeletionTests(DeleteFixture):
         media.write_bytes(b'v' * (2 * 1024 * 1024))
         poster = self.root / 'large-poster.jpg'
         poster.write_bytes(b'\xff\xd8\xffposter')
-        message = {'chat_id': 99, 'message_id': 1, 'caption': 'Large',
+        message = {'chat_id': 99, 'message_id': 1, 'caption': 'Large\n社区作者： #作者',
                    'media': [{'id': 'large', 'type': 'video', 'file_name': 'large.mp4',
                               'size': media.stat().st_size},
                              {'id': 'poster', 'type': 'photo', 'file_name': 'large-poster.jpg',

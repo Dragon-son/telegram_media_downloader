@@ -61,7 +61,9 @@
     channelId: null, backfillId: null, dialogBaseline: {}, pollTimer: null, refreshInFlight: false,
     packages: null, packageErrors: new Map(), packageRequest: 0, packageLoad: null, sessionEpoch: 0,
     archiveBusy: null, archiveActionBusy: null, archiveDetailKey: null, expandedGroups: new Set(), retryPending: new Set(), cancelPending: new Set(),
-    channelPluginOptions: {}, channelSourceRecord: {}, channelOptionsOwner: '', packageSettings: null, packageEditor: null, packageEditorError: '', packageSettingsBusy: false,
+    channelPluginOptions: {}, channelSourceRecord: {}, channelOptionsOwner: '', channelSingleDrafts: new Map(),
+    channelRules: [], channelRuleDrafts: new Map(), channelRoutingMode: 'single', channelHasMultiDraft: false, channelPreviewEpoch: 0,
+    packageSettings: null, packageEditor: null, packageEditorError: '', packageSettingsBusy: false,
   };
   const packageAssetLoads = new Map();
 
@@ -649,7 +651,8 @@
       meta.append(el('span', 'mono', printable(channel.chat_id)), el('span', '', channel.listen ? '监听已配置' : '不监听新消息'), el('span', '', channel.organizer ? `整理：${plugin ? plugin.name : channel.organizer}` : '不整理 · 普通下载'));
       main.append(heading, meta);
       const details = [];
-      if (channel.organizer) details.push(Array.isArray(channel.authors) && channel.authors.length ? `作者：${channel.authors.join('、')}` : '作者：不限');
+      if (channel.routing_mode === 'first_match') details.push(`首命中：${(channel.organizer_rules || []).map(rule => `${rule.plugin_id}${rule.enabled ? '' : '（停用）'}`).join(' → ')}；未匹配不下载`);
+      else if (channel.organizer) details.push(Array.isArray(channel.authors) && channel.authors.length ? `作者：${channel.authors.join('、')}` : '白名单：不限已识别作者；作者要求由规则决定');
       if (channel.output_dir) details.push(`目录：${channel.output_dir}`);
       if (Array.isArray(channel.media_types) && channel.media_types.length) details.push(`媒体：${channel.media_types.join(' / ')}`);
       if (details.length) main.append(el('p', 'task-detail', details.join(' · ')));
@@ -669,8 +672,7 @@
     const descriptor = packageFor(pluginId);
     return descriptor && Array.isArray(descriptor.channel_fields) ? descriptor.channel_fields : [];
   }
-  function renderChannelPluginFields(pluginId, channel = {}) {
-    const target = $('channel-plugin-fields');
+  function renderChannelPluginFields(pluginId, channel = {}, target = $('channel-plugin-fields'), idPrefix = 'channel-plugin-field') {
     target.replaceChildren();
     const fields = channelFields(pluginId);
     const packageError = state.packageErrors.get(pluginId);
@@ -689,7 +691,7 @@
       const fieldType = field.type;
       if (!['select', 'text', 'number', 'checkbox', 'textarea'].includes(fieldType)) continue;
       const wrapper = el('div', 'field full-span');
-      const id = `channel-plugin-field-${index}`;
+      const id = `${idPrefix}-${index}`;
       const label = el('label', '', field.label); label.htmlFor = id;
       const savedOptions = isObject(channel.plugin_options) ? channel.plugin_options : {};
       let value = own(savedOptions, field.key) ? savedOptions[field.key] : undefined;
@@ -726,19 +728,23 @@
     $('channel-authors').disabled = !active;
     const pluginId = $('channel-plugin').value;
     if (state.channelOptionsOwner !== pluginId) {
-      state.channelPluginOptions = {};
+      const previous = state.channelOptionsOwner;
+      state.channelSingleDrafts.set(previous, { plugin_options: channelPluginOptions(previous), authors: $('channel-authors').value });
+      const draft = state.channelSingleDrafts.get(pluginId);
+      state.channelPluginOptions = draft ? { ...draft.plugin_options } : {};
       state.channelSourceRecord = {};
+      $('channel-authors').value = draft ? draft.authors : '';
       state.channelOptionsOwner = pluginId;
     }
     renderChannelPluginFields(pluginId, { ...state.channelSourceRecord, plugin_options: state.channelPluginOptions });
-    setText('channel-plugin-help', active ? '先解析完整媒体组，再根据文案作者白名单过滤与下载。' : '不整理时沿用原下载逻辑，作者白名单不参与过滤。');
+    const descriptor = packageFor(pluginId);
+    setText('channel-plugin-help', active ? descriptor && descriptor.author_help || '先检查完整媒体组；作者白名单留空不限制已识别作者，作者是否必需由规则决定。' : '不整理时沿用原下载逻辑，作者白名单不参与过滤。');
   }
-  function channelPluginOptions() {
-    const pluginId = $('channel-plugin').value;
-    const result = isObject(state.channelPluginOptions) ? { ...state.channelPluginOptions } : {};
+  function channelPluginOptions(pluginId = $('channel-plugin').value, target = $('channel-plugin-fields'), baseline = state.channelPluginOptions) {
+    const result = isObject(baseline) ? { ...baseline } : {};
     for (const field of channelFields(pluginId)) {
       if (!isObject(field) || typeof field.key !== 'string') continue;
-      const input = [...$('channel-plugin-fields').querySelectorAll('[data-channel-field-key]')]
+      const input = [...target.querySelectorAll('[data-channel-field-key]')]
         .find(node => node.dataset.channelFieldKey === field.key);
       if (!input) continue;
       if (field.type === 'checkbox') result[field.key] = input.checked;
@@ -751,10 +757,138 @@
     }
     return result;
   }
+  function channelRoutingAction(action) {
+    try { action(); formError('channel-error', ''); }
+    catch (error) { formError('channel-error', error.message); $('channel-error').focus(); }
+    state.channelPreviewEpoch++; setText('channel-route-result', '');
+  }
+  function collectChannelRules() {
+    for (const card of $('channel-rules').querySelectorAll('[data-route-card]')) {
+      const rule = state.channelRules.find(item => item.id === card.dataset.routeCard);
+      if (!rule) continue;
+      rule.enabled = card.querySelector('[data-route-enabled]').checked;
+      rule.authors = parseList(card.querySelector('[data-route-authors]').value);
+      rule.plugin_options = channelPluginOptions(rule.plugin_id, card.querySelector('[data-route-fields]'), rule.plugin_options);
+      state.channelRuleDrafts.set(rule.plugin_id, { authors: [...rule.authors], plugin_options: { ...rule.plugin_options } });
+    }
+  }
+  function renderChannelRules(focusId = null, focusAction = null) {
+    const cards = state.channelRules.map((rule, index) => {
+      const card = el('article', 'routing-rule'); card.dataset.routeCard = rule.id;
+      const heading = el('div', 'routing-rule-heading'); heading.append(el('h4', '', `优先级 ${index + 1}`));
+      const controls = el('div', 'routing-rule-actions');
+      for (const [direction, label, disabled] of [['up', '上移', index === 0], ['down', '下移', index === state.channelRules.length - 1]]) {
+        const move = button(label, null, () => channelRoutingAction(() => {
+          collectChannelRules(); const next = index + (direction === 'up' ? -1 : 1);
+          [state.channelRules[index], state.channelRules[next]] = [state.channelRules[next], state.channelRules[index]];
+          renderChannelRules(rule.id, direction);
+        }), 'button small');
+        move.dataset.routeMove = direction; move.disabled = disabled; move.setAttribute('aria-label', `${label}规则 ${rule.plugin_id}`); controls.append(move);
+      }
+      const remove = button('移除', 'trash', () => channelRoutingAction(() => {
+        collectChannelRules(); state.channelRules = state.channelRules.filter(item => item.id !== rule.id); renderChannelRules();
+      }), 'button small'); remove.dataset.routeRemove = ''; controls.append(remove); heading.append(controls);
+      const fields = el('div', 'form-grid'); const selectorField = el('div', 'field full-span');
+      const label = el('label', '', '整理规则'); const selector = el('select'); selector.id = `route-${rule.id}-plugin`; label.htmlFor = selector.id; selector.dataset.routePlugin = '';
+      const plugins = collection('plugins') || [];
+      for (const plugin of plugins) {
+        const option = new Option(`${plugin.name || plugin.id} · v${plugin.version}${plugin.supports_match ? '' : '（无 match）'}`, plugin.id);
+        option.disabled = state.channelRules.some(other => other.id !== rule.id && other.plugin_id === plugin.id); selector.append(option);
+      }
+      if (!plugins.some(plugin => plugin.id === rule.plugin_id)) selector.append(new Option(`${rule.plugin_id}（当前规则不可用）`, rule.plugin_id));
+      selector.value = rule.plugin_id;
+      selector.addEventListener('change', () => channelRoutingAction(() => {
+        const selected = selector.value; collectChannelRules();
+        if (state.channelRules.some(other => other.id !== rule.id && other.plugin_id === selected)) throw new Error('同一规则不能重复添加。');
+        const draft = state.channelRuleDrafts.get(selected);
+        rule.plugin_id = selected; rule.authors = draft ? [...draft.authors] : []; rule.plugin_options = draft ? { ...draft.plugin_options } : {};
+        renderChannelRules(rule.id, 'plugin');
+      }));
+      selectorField.append(label, selector); fields.append(selectorField);
+      const enabledLabel = el('label', 'check-label'); const enabled = el('input'); enabled.type = 'checkbox'; enabled.checked = rule.enabled; enabled.dataset.routeEnabled = ''; enabledLabel.append(enabled, el('span', '', '启用此规则')); fields.append(enabledLabel);
+      const authorField = el('div', 'field full-span'); const authorLabel = el('label', '', '此规则的作者白名单');
+      const authorInput = el('textarea'); authorInput.rows = 2; authorInput.id = `route-${rule.id}-authors`; authorInput.dataset.routeAuthors = ''; authorInput.value = rule.authors.join('\n'); authorLabel.htmlFor = authorInput.id;
+      const descriptor = packageFor(rule.plugin_id);
+      const help = el('p', 'field-help', descriptor && descriptor.author_help || '留空不限制已识别作者；是否必须识别作者由规则决定。只匹配作者行，不使用发送者或任意标签。');
+      help.id = `route-${rule.id}-help`; authorInput.setAttribute('aria-describedby', help.id); authorField.append(authorLabel, authorInput, help); fields.append(authorField);
+      const options = el('div', 'form-grid full-span'); options.dataset.routeFields = '';
+      renderChannelPluginFields(rule.plugin_id, rule, options, `route-${rule.id}-field`); fields.append(options);
+      const plugin = plugins.find(item => item.id === rule.plugin_id);
+      if (!plugin || plugin.supports_match !== true) fields.append(el('p', 'form-error full-span', '这条规则没有可用的显式 match；启用后不能保存为多规则分流。'));
+      card.append(heading, fields); return card;
+    });
+    $('channel-rules').replaceChildren(...cards);
+    $('channel-add-rule').disabled = state.channelRules.length >= 8 || !(collection('plugins') || []).some(plugin => !state.channelRules.some(rule => rule.plugin_id === plugin.id));
+    if (focusId) {
+      const card = cards.find(item => item.dataset.routeCard === focusId);
+      const target = card && (focusAction === 'plugin' ? card.querySelector('[data-route-plugin]') : card.querySelector(`[data-route-move="${focusAction}"]`));
+      if (target && !target.disabled) target.focus(); else if (card) card.querySelector('[data-route-plugin]').focus();
+    }
+  }
+  function addChannelRule() {
+    collectChannelRules(); if (state.channelRules.length >= 8) throw new Error('最多添加 8 条规则。');
+    const plugin = (collection('plugins') || []).find(item => item.supports_match === true && !state.channelRules.some(rule => rule.plugin_id === item.id))
+      || (collection('plugins') || []).find(item => !state.channelRules.some(rule => rule.plugin_id === item.id));
+    if (!plugin) throw new Error('没有可添加的规则；同一规则不能重复使用。');
+    const draft = state.channelRuleDrafts.get(plugin.id);
+    const randomId = Array.from(window.crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, '0')).join('');
+    const rule = { id: `route_${randomId}`, plugin_id: plugin.id, enabled: true,
+      authors: draft ? [...draft.authors] : [], plugin_options: draft ? { ...draft.plugin_options } : {} };
+    state.channelRules.push(rule); renderChannelRules(rule.id, 'plugin');
+  }
+  function syncChannelRouting(capture = true) {
+    if (capture && state.channelRoutingMode === 'first_match') collectChannelRules();
+    if (capture && state.channelRoutingMode === 'single' && $('channel-plugin').value) state.channelPluginOptions = channelPluginOptions();
+    const multiple = $('channel-routing-mode').value === 'first_match';
+    if (multiple && !state.channelHasMultiDraft && $('channel-plugin').value && state.channelRoutingMode === 'single') {
+      const plugin = $('channel-plugin').value;
+      const original = (state.channelSourceRecord.organizer_rules || []).find(rule => rule.plugin_id === plugin);
+      state.channelRules = [{ id: original && original.id || `legacy-${plugin}`, plugin_id: plugin, enabled: true, authors: parseList($('channel-authors').value), plugin_options: channelPluginOptions() }];
+    }
+    if (multiple) state.channelHasMultiDraft = true;
+    state.channelRoutingMode = multiple ? 'first_match' : 'single';
+    $('channel-ordered-rules').hidden = !multiple; $('channel-single-plugin').hidden = multiple; $('channel-single-authors').hidden = multiple;
+    if (multiple) { $('channel-plugin-fields').hidden = true; renderChannelRules(); }
+    else syncChannelPlugin();
+  }
+  function validateChannelRouting(payload) {
+    if (payload.routing_mode !== 'first_match') return;
+    if (!payload.organizer_rules.length || payload.organizer_rules.length > 8) throw new Error('多规则分流需要选择 1–8 条规则；未匹配不会普通下载。');
+    if (new Set(payload.organizer_rules.map(rule => rule.plugin_id)).size !== payload.organizer_rules.length) throw new Error('同一规则不能重复添加。');
+    for (const rule of payload.organizer_rules) if (rule.enabled && !(collection('plugins') || []).some(plugin => plugin.id === rule.plugin_id && plugin.supports_match === true)) throw new Error(`规则 ${rule.plugin_id} 不支持 match，请先升级规则或停用该项。`);
+  }
+  async function previewChannelRouting() {
+    const channel = channelPayload(); validateChannelRouting(channel);
+    let media;
+    try { media = JSON.parse($('channel-preview-media').value || '[]'); } catch (_error) { throw new Error('媒体元数据必须是 JSON 数组。'); }
+    if (!Array.isArray(media) || media.length > 100) throw new Error('预览媒体必须是最多 100 项的 JSON 数组。');
+    const epoch = ++state.channelPreviewEpoch; setText('channel-route-result', '正在检查已保存规则…');
+    let result;
+    try { result = await api('/routing/preview', { method: 'POST', body: { channel, message: { chat_id: channel.chat_id || 'preview', message_id: 'preview', caption: $('channel-preview-caption').value, media } } }); }
+    catch (error) {
+      if (epoch !== state.channelPreviewEpoch || !$('channel-dialog').open) return;
+      setText('channel-route-result', '预览失败，未能作出路由决定。'); throw error;
+    }
+    if (epoch !== state.channelPreviewEpoch || !$('channel-dialog').open) return;
+    if (!['matched', 'unmatched', 'rejected', 'filtered'].includes(result.status)) throw new Error('服务端返回了未知路由状态。');
+    const lines = [`状态：${result.status} · ${result.reason || ''}`];
+    if (result.plugin_id) lines.push(`规则：${result.plugin_id} · v${result.plugin_version || '?'}`);
+    if (result.metadata && result.metadata.author) lines.push(`作者：${result.metadata.author}`);
+    for (const item of result.trace || []) lines.push(`${item.plugin_id || item.rule_id || ''} → ${item.status}：${item.reason || ''}`);
+    setText('channel-route-result', lines.join('\n'));
+  }
   function channelPayload() {
-    const organizer = $('channel-plugin').value;
-    const pluginOptions = organizer ? channelPluginOptions() : {};
-    return { chat_id: $('channel-chat').value.trim(), title: $('channel-title').value.trim(), enabled: $('channel-enabled').checked, listen: $('channel-listen').checked, organizer, ...(organizer ? { plugin_options: pluginOptions } : {}), authors: parseList($('channel-authors').value), output_dir: $('channel-output').value.trim(), download_filter: $('channel-filter').value, media_types: [...$('channel-media').querySelectorAll('input:checked')].map(node => node.value) };
+    const multiple = $('channel-routing-mode').value === 'first_match';
+    if (multiple) collectChannelRules();
+    const organizer = multiple ? state.channelRules[0] && state.channelRules[0].plugin_id || '' : $('channel-plugin').value;
+    const pluginOptions = multiple ? state.channelRules[0] && state.channelRules[0].plugin_options || {} : organizer ? channelPluginOptions() : {};
+    const authors = multiple ? state.channelRules[0] && state.channelRules[0].authors || [] : parseList($('channel-authors').value);
+    const original = (state.channelSourceRecord.organizer_rules || []).find(rule => rule.plugin_id === organizer);
+    const selectedRules = multiple ? state.channelRules.map(rule => ({ ...rule, authors: [...rule.authors], plugin_options: { ...rule.plugin_options } }))
+      : organizer ? [{ id: original && original.id || `legacy-${organizer}`, plugin_id: organizer, enabled: true, authors, plugin_options: pluginOptions }] : [];
+    return { chat_id: $('channel-chat').value.trim(), title: $('channel-title').value.trim(), enabled: $('channel-enabled').checked, listen: $('channel-listen').checked,
+      routing_mode: multiple ? 'first_match' : 'single', organizer_rules: selectedRules, organizer, ...(organizer ? { plugin_options: pluginOptions } : {}), authors,
+      output_dir: $('channel-output').value.trim(), download_filter: $('channel-filter').value, media_types: [...$('channel-media').querySelectorAll('input:checked')].map(node => node.value) };
   }
   async function openChannel(channel = null) {
     await loadPackages();
@@ -777,8 +911,15 @@
     state.channelPluginOptions = isObject(channel && channel.plugin_options) ? { ...channel.plugin_options } : {};
     state.channelSourceRecord = channel || {};
     state.channelOptionsOwner = channel && channel.organizer || '';
+    state.channelSingleDrafts = new Map(); state.channelRuleDrafts = new Map(); state.channelPreviewEpoch++;
+    state.channelRules = channel && Array.isArray(channel.organizer_rules) ? channel.organizer_rules.map(rule => ({ id: rule.id, plugin_id: rule.plugin_id, enabled: rule.enabled !== false, authors: [...(rule.authors || [])], plugin_options: { ...(rule.plugin_options || {}) } })) : [];
+    $('channel-routing-mode').value = channel && channel.routing_mode === 'first_match' ? 'first_match' : 'single';
+    state.channelRoutingMode = $('channel-routing-mode').value;
+    state.channelHasMultiDraft = state.channelRoutingMode === 'first_match';
     fillPluginSelect(channel && channel.organizer || '');
     syncChannelPlugin();
+    syncChannelRouting(false);
+    $('channel-preview-caption').value = ''; $('channel-preview-media').value = '[]'; setText('channel-route-result', '');
     formError('channel-error', ''); state.dialogBaseline['channel-dialog'] = JSON.stringify(channelPayload());
     $('channel-dialog').showModal();
   }
@@ -789,6 +930,7 @@
     for (const [key, value] of Object.entries(expected)) {
       if (['enabled', 'listen', 'organizer'].includes(key) && !deepEqual(channel[key] || (key === 'organizer' ? '' : false), value)) throw new Error(`任务字段 ${key} 的读回值不一致，请刷新确认。`);
       if (key === 'plugin_options' && !deepEqual(channel.plugin_options || {}, value)) throw new Error('任务字段 plugin_options 的读回值不一致，请刷新确认。');
+      if (['routing_mode', 'organizer_rules'].includes(key) && !deepEqual(channel[key], value)) throw new Error(`任务字段 ${key} 的读回值不一致，请刷新确认。`);
     }
     return channel;
   }
@@ -799,6 +941,7 @@
   }
   async function saveChannel() {
     const payload = channelPayload();
+    validateChannelRouting(payload);
     if (!payload.chat_id) throw new Error('请填写群组 / 频道 ID 或链接。');
     const id = state.channelId;
     const result = await api(id ? `/channels/${encodeURIComponent(id)}` : '/channels', { method: id ? 'PUT' : 'POST', body: payload });
@@ -1896,6 +2039,10 @@
     document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('cancel', event => { if (!canCloseDialog(dialog.id)) event.preventDefault(); }));
     $('channel-search').addEventListener('input', renderChannels);
     $('channel-plugin').addEventListener('change', syncChannelPlugin);
+    $('channel-routing-mode').addEventListener('change', () => channelRoutingAction(() => syncChannelRouting()));
+    $('channel-add-rule').addEventListener('click', () => channelRoutingAction(addChannelRule));
+    $('channel-route-preview').addEventListener('click', () => { void run($('channel-route-preview'), previewChannelRouting, 'channel-error'); });
+    $('channel-form').addEventListener('input', () => { state.channelPreviewEpoch++; setText('channel-route-result', ''); });
     $('channel-form').addEventListener('submit', event => { event.preventDefault(); void run($('channel-submit'), saveChannel, 'channel-error'); });
     $('backfill-form').addEventListener('submit', event => { event.preventDefault(); void run($('backfill-submit'), saveBackfill, 'backfill-error'); });
     $('job-status').addEventListener('change', () => { state.jobStatus = $('job-status').value; state.jobOffset = 0; void loadResource('jobs'); });

@@ -3,6 +3,7 @@
 Only Telegram transport and upload notifications are injected. No accounts,
 production configuration, network access, or real user captions are used.
 """
+import ast
 import asyncio
 import json
 import os
@@ -17,9 +18,10 @@ from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, Mock
 
-from organizer import OrganizerEngine
+from organizer import OrganizerEngine, RuleMatchSkip
 from test_legacy_hooks import load_functions
 
 
@@ -32,8 +34,17 @@ class EmbyAuthorLabels(unittest.TestCase):
             state = Path(root) / "state"
             engine = OrganizerEngine(state)
             current = engine.plugins.get("emby")
-            old_code = current["code"].replace("海角社区作者|", "", 1)
+            # Model the pre-matcher snapshot, not a new rule with an edited
+            # parser. Old queued jobs must retain their permissive legacy API.
+            current_code = cast(str, current["code"])
+            lines = current_code.splitlines(keepends=True)
+            matchers = [node for node in ast.parse(current_code).body
+                        if isinstance(node, ast.FunctionDef) and node.name == "match"]
+            for node in reversed(matchers):
+                del lines[node.lineno - 1:node.end_lineno]
+            old_code = "".join(lines).replace("海角社区作者|", "", 1)
             saved = engine.plugins.update("emby", old_code, expected_version=current["version"])
+            self.assertFalse(saved["supports_match"])
             restarted = OrganizerEngine(state)
             self.assertEqual(old_code, restarted.plugins.get("emby")["code"])
             message = {"chat_id": -1001234567890, "message_id": 10, "caption": CAPTION,
@@ -63,12 +74,18 @@ class EmbyAuthorLabels(unittest.TestCase):
     def test_unlabelled_hashtag_and_sender_are_not_an_author(self):
         with tempfile.TemporaryDirectory() as root:
             engine = OrganizerEngine(Path(root) / "state")
-            result = engine.preview("emby", {
+            message = {
                 "chat_id": -1001234567890, "message_id": 10,
                 "caption": "测试作品\n简介 #不是作者", "sender": "不要推断发送者",
                 "media": [{"id": "11", "type": "video"}, {"id": "10", "type": "photo"}],
-            })
-            self.assertEqual("", result["metadata"]["author"])
+            }
+            decision = engine.match("emby", message)
+            self.assertEqual("unmatched", decision["status"])
+            metadata = decision.get("metadata", {})
+            assert isinstance(metadata, dict)
+            self.assertEqual("", metadata.get("author", ""))
+            with self.assertRaises(RuleMatchSkip):
+                engine.preview("emby", message)
 
 
 class Status(Enum):

@@ -279,7 +279,8 @@ class ManagementService:
 
     def delete_plugin(self, identifier):
         self._plugin(identifier)
-        if any(c.get('organizer') == identifier for c in self.config.channels()):
+        if any(c.get('organizer') == identifier or any(rule.get('plugin_id') == identifier
+               for rule in c.get('organizer_rules', [])) for c in self.config.channels()):
             raise ConflictError('仍有频道引用此插件，请先解除关联')
         if any(j.get('plugin_id') == identifier and j['status'] in ('queued', 'running', 'downloading', 'organizing', 'cancelling', 'interrupted', 'failed') for j in self._all_jobs()):
             raise ConflictError('仍有可执行/可重试任务引用此插件')
@@ -332,10 +333,51 @@ class ManagementService:
                           if key not in ('plugin_version', 'authors')}
         safe_options = validate_options(identifier, plugin_options, self.packages)
         safe_options.update(controls)
-        return self.engine.preview(identifier, payload, options=safe_options)
+        from organizer.errors import RuleMatchSkip
+        try:
+            return self.engine.preview(identifier, payload, options=safe_options)
+        except RuleMatchSkip as exc:
+            return dict(exc.decision, metadata=exc.metadata, items=[])
+
+    def routing_preview(self, body):
+        from . import routing
+        from .config import validate_filter
+        from organizer.engine import _message
+        _object(body)
+        if set(body) - {'channel', 'message'}:
+            raise ValidationError('路由预览只接受 channel 和 message；脚本须先保存')
+        channel = body.get('channel')
+        _object(channel, 'channel')
+        if 'code' in channel:
+            raise ValidationError('预览不接受未保存脚本')
+        validate_filter(channel.get('download_filter', ''))
+        self.config._media_types(channel.get('media_types', []))
+        message = _message(body.get('message'))
+        _text(message.get('caption', ''), 'caption', 65536, empty=True)
+        if len(message.get('media', [])) > 100:
+            raise ValidationError('预览媒体最多 100 项')
+        normalized = routing.configuration(channel, self.packages, self.state_dir)
+        candidate = dict(channel, **normalized)
+        for rule in normalized['organizer_rules']:
+            self._plugin(rule['plugin_id'])
+        application = getattr(self.runtime, 'legacy_app', None) if self.runtime else None
+        if not routing.filter_accepts(candidate, message, application):
+            return dict(status='filtered', reason='任务下载过滤器拒绝', trace=[])
+        return routing.select(self.engine, candidate, message)
 
     def save_channel(self, patch, identifier=None, revision=None):
         _object(patch)
+        from . import routing
+        existing = next((c for c in self.config.channels() if c['id'] == identifier), {}) if identifier else {}
+        draft = routing.channel_patch(existing, patch, self.packages, self.state_dir)
+        candidate = dict(existing, **draft)
+        for rule in routing.configuration(candidate, self.packages, self.state_dir)['organizer_rules']:
+            try:
+                saved = self._plugin(rule['plugin_id'])
+            except NotFoundError as exc:
+                raise ValidationError('指定的整理规则不存在') from exc
+            if draft['routing_mode'] == 'first_match' and rule['enabled'] and not saved.get('supports_match'):
+                raise ValidationError('多规则分流要求 match 入口：' + rule['plugin_id'])
         if patch.get('organizer'):
             try:
                 self._plugin(patch['organizer'])
@@ -394,6 +436,9 @@ class ManagementService:
             raise ConflictError('频道已禁用，请先启用再执行历史任务')
         # The HTTP service may be offline: pin any durable mapping without a client.
         channel = _with_binding(channel, self.jobs)
+        from . import routing
+        if channel.get('routing_mode') == 'first_match':
+            channel = routing.freeze(channel, self.engine, self.packages)
         selected = self._plugin(channel['organizer']) if channel.get('organizer') else None
         source = {'chat_id': channel['chat_id']}
         payload = dict(spec, channel=channel, waiting_for_connection=not self.runtime_status()['connected'])

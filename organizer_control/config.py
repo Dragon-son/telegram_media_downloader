@@ -14,6 +14,7 @@ from .errors import ConflictError, NotFoundError, ValidationError
 from .persistence import atomic_write, blank_secret, is_secret, locked, plain, redact, secret_values
 from organizer.packages import PackageCatalog
 from .plugin_options import channel_options, channel_patch, aliases, legacy_fields
+from . import routing
 
 MEDIA_TYPES = ('audio', 'photo', 'video', 'document', 'voice', 'video_note', 'animation', 'sticker')
 
@@ -421,6 +422,16 @@ class ConfigStore:
         if not isinstance(result['authors'], list) or any(not isinstance(v, str) for v in result['authors']):
             problems.append('authors 必须是字符串数组')
             result['authors'] = []
+        try:
+            result.update(routing.configuration(result, self.packages, self.plugin_state_dir))
+            if result['organizer_rules']:
+                first = result['organizer_rules'][0]
+                result.update(organizer=first['plugin_id'], authors=first['authors'], plugin_options=first['plugin_options'])
+                result.update(aliases(first['plugin_id'], first['plugin_options'], self.packages))
+            else:
+                result.update(organizer='', plugin_options={})
+        except (ValidationError, ValueError, TypeError) as exc:
+            problems.append(str(exc))
         for field in ('organizer', 'output_dir', 'download_filter'):
             if result.get(field) is not None and not isinstance(result.get(field, ''), str):
                 problems.append(field + ' 必须是字符串')
@@ -521,10 +532,16 @@ class ConfigStore:
                             'authors': [], 'output_dir': '', 'download_filter': '', 'media_types': []}
                 data['chat'].append(existing)
             patch = channel_patch(existing, patch, self.packages, self.plugin_state_dir)
+            patch = routing.channel_patch(existing, patch, self.packages, self.plugin_state_dir)
             chat_id = patch.get('chat_id', existing['chat_id'])
             for other in data['chat']:
                 if other['id'] != existing['id'] and str(self._channel(other).get('chat_id')) == str(chat_id):
                     raise ConflictError('该 Telegram 频道已存在')
+            # Both are fully validated canonical values, not recursive patches.
+            # An empty options object must remove the prior plugin's keys.
+            for key in ('plugin_options', 'organizer_rules'):
+                if key in patch:
+                    existing[key] = copy.deepcopy(patch[key])
             _merge(existing, patch)
             self._write(data)
             return self._channel(existing)

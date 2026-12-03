@@ -28,6 +28,14 @@ app = create_app(service)
 - `merge_runtime(snapshot: dict) -> dict`：**只合并现存频道的运行时字段** `last_read_message_id/ids_to_retry`；单调推进游标，不恢复网页已删除频道，也不覆盖网页规则/设置。返回最新原始配置。
 - `secret_values() -> list[str]`：仅供内部日志脱敏。
 
+## 有序首命中路由
+
+频道新增 `routing_mode: single|first_match` 和 `organizer_rules`（最多 8 项，每项为稳定 id、plugin_id、enabled、authors、plugin_options）。旧 organizer/authors/plugin_options 保持首项兼容投影；旧单规则读取规范化不改写配置。first_match 全部停用或未匹配时不普通下载，已识别规则拒绝时不尝试下一条。
+
+`POST /api/organizer/routing/preview` 接受 `{channel: 当前任务草稿, message: 安全元数据}`，需认证、JSON 和 CSRF。返回 matched/unmatched/rejected/filtered、reason、trace 以及选中的稳定规则与版本；不接收未保存 code、不保存频道、不排队、不下载。普通规则 preview 的 RuleMatchSkip 返回正常跳过决定，worker 真错误仍是错误响应。
+
+补采固定所有路由版本/顺序/参数/作者；子作业固定选中规则。重试不换插件或新默认，当前停用、移除和更严格过滤仍可停止下载。完整字段与作者语义见 [多规则分流](organizer-routing.md)。
+
 ## JobStore
 
 - `JobStore(db_path, recover=True, secrets_provider=None)`：SQLite WAL/FULL，启动把遗留 running/downloading/organizing 改为 interrupted（不要在同一活跃 worker 旁以 recover=True 再建另一个 store）。

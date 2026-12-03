@@ -91,13 +91,44 @@ def validate_code(code):
                     if alias.name not in ALLOWED_MODULES[node.module] or (alias.asname and (alias.asname.startswith("__") or alias.asname in FORBIDDEN_NAMES)):
                         errors.append("Imported capability not permitted: " + alias.name)
     definitions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
-    for names, arity in ((["parse"], 2), (["plan", "organize_plan"], 3)):
+    signatures = [(["parse"], 2), (["plan", "organize_plan"], 3)]
+    if "match" in definitions:
+        signatures.append((["match"], 2))
+    for names, arity in signatures:
         function = next((definitions[name] for name in names if name in definitions), None)
         if function is None:
             errors.append("Missing function: " + names[0])
         elif len(function.args.posonlyargs) + len(function.args.args) != arity or function.args.vararg or function.args.kwarg or function.args.kwonlyargs:
             errors.append(names[0] + " must accept exactly " + str(arity) + " positional arguments")
     return {"valid": not errors, "errors": list(dict.fromkeys(errors))[:30]}
+
+
+def supports_match(code):
+    """Discover an optional entry point without importing/executing the rule."""
+    return any(isinstance(node, ast.FunctionDef) and node.name == "match"
+               for node in ast.parse(code).body)
+
+
+def normalize_match(value):
+    """Strict bounded decision contract shared by worker and host transport."""
+    if not isinstance(value, dict) or set(value) - {"status", "reason", "metadata"}:
+        raise ValueError("match must return {status, reason, metadata?}")
+    status, reason = value.get("status"), value.get("reason")
+    if not isinstance(status, str) or status not in {"matched", "unmatched", "rejected"}:
+        raise ValueError("Invalid match status")
+    if (not isinstance(reason, str) or len(reason.encode("utf-8")) > 512
+            or any(ord(c) < 32 or ord(c) == 127 for c in reason)):
+        raise ValueError("match.reason must be safe text of at most 512 bytes")
+    result = {"status": status, "reason": reason}
+    if "metadata" in value:
+        metadata = value["metadata"]
+        if not isinstance(metadata, dict) or set(metadata) - {"title", "author", "plot"}:
+            raise ValueError("Invalid match metadata fields")
+        for key, item in metadata.items():
+            if not isinstance(item, str) or len(item.encode("utf-8")) > 65536:
+                raise ValueError("match metadata must be bounded text")
+        result["metadata"] = dict(metadata)
+    return result
 
 
 def safe_component(value, fallback="untitled", max_bytes=180):

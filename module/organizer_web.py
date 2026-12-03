@@ -273,6 +273,10 @@ def create_app(service: ManagementService, *, cookie_secure=False):
     def plugin_preview(identifier):
         return jsonify(service.preview(identifier, body()))
 
+    @app.route(PREFIX + '/routing/preview', methods=['POST'])
+    def routing_preview():
+        return jsonify(service.safe(service.routing_preview(body())))
+
     @app.route(PREFIX + '/plugin-packages', methods=['GET'])
     def plugin_packages():
         return jsonify(packages=service.plugin_packages())

@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 import xml.etree.ElementTree as ET
 
-from organizer import OrganizerEngine, OrganizerError, PluginValidationError, PluginTimeoutError
+from organizer import OrganizerEngine, OrganizerError, PluginValidationError, PluginTimeoutError, RuleMatchSkip
 
 
 TEXT_PLUGIN = '''import json
@@ -63,7 +63,21 @@ class EngineCase(unittest.TestCase):
         message = copy.deepcopy(self.message)
         message["caption"] = "作品\n简介 #不是作者\n正文 #也不是作者"
         message["sender"] = "sender-is-not-author"
-        self.assertEqual(self.engine.preview("emby", message)["metadata"]["author"], "")
+        # The explicit matcher must not treat body tags or sender as authors.
+        decision = self.engine.match("emby", message)
+        self.assertEqual(decision["status"], "unmatched")
+        metadata = decision.get("metadata", {})
+        assert isinstance(metadata, dict)
+        self.assertEqual(metadata.get("author", ""), "")
+        for operation in (
+            lambda: self.engine.preview("emby", message),
+            lambda: self.organize(message=message),
+        ):
+            with self.assertRaises(RuleMatchSkip) as skipped:
+                operation()
+            self.assertEqual(skipped.exception.decision["status"], "unmatched")
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.video.read_bytes(), b"video-data12")
 
     def test_multiple_videos_independent_movies_original_extensions(self):
         message = copy.deepcopy(self.message)

@@ -414,4 +414,16 @@ dialog::backdrop { background: var(--overlay); }
   .pagination { padding-inline: 10px; gap: 7px; }
   .pagination > span { flex-basis: 100%; }
 }
+.routing-rules { display: grid; gap: 14px; margin-block: 14px; min-width: 0; }
+.routing-rule { padding: 16px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-raised); min-width: 0; }
+.routing-rule-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+.routing-rule-heading h4 { margin: 0; font-size: 14px; }
+.routing-rule-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.routing-rule-actions .button { min-height: 44px; min-width: 44px; }
+.routing-rule .form-grid, .routing-rule .field { min-width: 0; }
+.routing-preview { display: grid; gap: 10px; border-top: 1px solid var(--border); padding-top: 18px; margin-top: 20px; min-width: 0; }
+.routing-preview h3 { margin: 0; font-size: 15px; }
+.routing-preview .button { justify-self: start; }
+.routing-result { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-width: 100%; margin: 0; font: inherit; font-size: 13px; color: var(--muted); }
+@media (max-width: 720px) { .routing-rule { padding: 12px; } .routing-rule-heading { align-items: flex-start; } .routing-rule-actions { width: 100%; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; } }

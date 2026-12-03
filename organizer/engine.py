@@ -10,9 +10,9 @@ from typing import Any
 
 from . import _deletion
 from ._filesystem import SecureFS, SourceFile, absolute_path, validate_relative
-from ._policy import safe_component
+from ._policy import safe_component, supports_match
 from ._runner import run_rule
-from .errors import OrganizerError
+from .errors import OrganizerError, RuleMatchSkip
 from .plugins import PluginRegistry
 
 MAX_MEDIA = 256
@@ -221,7 +221,7 @@ class OrganizerEngine:
         self.packages = packages if packages is not None else PackageCatalog()
         self.plugins = PluginRegistry(self.state_dir, catalog=self.packages)
 
-    def _prepare(self, plugin_id, message, options):
+    def _execution_input(self, plugin_id, message, options):
         message = _message(message)
         if options is not None and not isinstance(options, dict):
             raise OrganizerError("Options must be a JSON object")
@@ -246,13 +246,30 @@ class OrganizerEngine:
         expected_ids = options.get("expected_media_ids")
         if expected_ids is not None and (not isinstance(expected_ids, list) or {str(item) for item in expected_ids} != {item["id"] for item in message["media"]}):
             raise OrganizerError("Source album is incomplete (expected_media_ids)")
+        return snapshot, message, options
+
+    def match(self, plugin_id, message, options=None):
+        snapshot, message, options = self._execution_input(plugin_id, message, options)
+        if supports_match(snapshot["code"]):
+            decision = run_rule(snapshot["code"], message, options, self.state_dir,
+                                self.timeout, action="match")["decision"]
+        else:
+            decision = {"status": "unsupported", "reason": "Rule has no match entry point"}
+        return dict(decision, plugin_id=plugin_id, plugin_version=snapshot["version"])
+
+    def _prepare(self, plugin_id, message, options):
+        snapshot, message, options = self._execution_input(plugin_id, message, options)
         response = run_rule(snapshot["code"], message, options, self.state_dir, self.timeout)
+        if "decision" in response:
+            raise RuleMatchSkip(dict(response["decision"], plugin_id=plugin_id,
+                                     plugin_version=snapshot["version"]))
         metadata, items, required = _normalize_plan(response["parsed"], response["plan"], message)
         return snapshot, message, metadata, items, required
 
     def preview(self, plugin_id, message, options=None):
-        snapshot, _message_value, metadata, items, _required = self._prepare(plugin_id, message, options)
-        return {"metadata": metadata, "items": items, "plugin_id": plugin_id, "plugin_version": snapshot["version"]}
+        snapshot, _message_value, metadata, items, required = self._prepare(plugin_id, message, options)
+        return {"metadata": metadata, "items": items, "required_media": required,
+                "plugin_id": plugin_id, "plugin_version": snapshot["version"]}
 
     def organize(self, plugin_id, message, media_paths, output_dir, options=None):
         try:

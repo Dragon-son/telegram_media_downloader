@@ -8,8 +8,8 @@ import sys
 from .errors import PluginExecutionError, PluginTimeoutError
 
 
-def run_rule(code, message, options, state_dir, timeout):
-    request = json.dumps({"code": code, "message": message, "options": options}, ensure_ascii=False, allow_nan=False).encode("utf-8")
+def run_rule(code, message, options, state_dir, timeout, *, action="plan"):
+    request = json.dumps({"code": code, "message": message, "options": options, "action": action}, ensure_ascii=False, allow_nan=False).encode("utf-8")
     if len(request) > 2 * 1024 * 1024:
         raise PluginExecutionError("Rule payload exceeds 2 MiB")
     process = subprocess.Popen(
@@ -34,6 +34,8 @@ def run_rule(code, message, options, state_dir, timeout):
         response = json.loads(stdout)
     except (ValueError, UnicodeError):
         raise PluginExecutionError("Plugin worker failed (resource limit or invalid response)") from None
+    if not isinstance(response, dict):
+        raise PluginExecutionError("Plugin response must be a JSON object")
     if process.returncode or "error" in response:
         raise PluginExecutionError("Plugin failed: " + str(response.get("error", "resource limit"))[:500])
     return response

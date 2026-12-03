@@ -18,6 +18,14 @@ def plan(message, parsed, options):
 
 也可以使用 `organize_plan` 作为 `plan` 的兼容名称。两个函数都只接收有限 JSON 数据，不接收 Telegram 客户端、源文件路径、输出目录或会话对象。
 
+## 可选格式匹配入口
+
+多规则分流需要额外提供 `match(message, options)`，恰好两个位置参数，返回 `{status: "matched"|"unmatched"|"rejected", reason: "安全短文本", metadata?: {title, author, plot}}`。reason 最多 512 UTF-8 字节、不能含控制字符；metadata 仅接受上述字符串键，每项最多 65536 字节。未知字段、非法 JSON、异常或超时是真实错误，不得当作未匹配。
+
+`engine.match(id, message, options)` 只做受限匹配；旧无入口规则返回 `unsupported`，仍可单规则使用。`preview/organize` 对新入口同样执行门禁，非 matched 抛 `RuleMatchSkip`，不调用 parse/plan、不写媒体。`plugins.get/list` 静态暴露 `supports_match`，不执行脚本发现能力。版本控制键不会传入脚本；作者白名单通过保留执行参数 `authors` 传入，不属于包自有参数。
+
+详见 [多规则路由与作者策略](organizer-routing.md)。
+
 ## 2. 输入合同
 
 `message` 只包含经过字段白名单处理的数据，常用字段如下：
@@ -96,11 +104,11 @@ def plan(message, parsed, options):
 
 标准流程是：
 
-1. Telegram 适配层先收齐完整消息组；
-2. 调用 `parse`，再执行作者/规则筛选；
-3. 按 `required_media` 和文件引用下载并校验媒体；
-4. 调用 `plan`；
-5. Organizer 引擎在受控输出目录中完成 staging、发布和事务恢复。
+1. Telegram 适配层先收齐完整消息组，执行任务级过滤；
+2. 按有序 match 选择一条规则，仅 unmatched 继续；
+3. 用同一固定版本执行 preview（match、parse、plan），核验作者及必需媒体；
+4. 通过固定与当前更严格策略后才下载媒体；
+5. organize 重新检查同版本门禁与计划，再完成 staging、发布和事务恢复。
 
 插件只描述最终布局。普通下载缓存、上传、转发和 Telegram 消息保留策略由适配层负责，不应写进规则。
 

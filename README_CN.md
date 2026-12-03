@@ -151,7 +151,7 @@ docker compose run --rm --service-ports telegram_media_downloader python organiz
 
 取消不会删除已下载文件、未完成缓存、整理作品或 Telegram 消息，也不会取消其他任务。已进入原子发布的“整理中”任务不可中途取消，避免留下半份作品；界面会明确提示。取消历史补采仅停止该批次后续扫描，已经生成的独立消息任务需分别取消。取消记录保留在历史中，可用“已取消”状态筛选，重启不会自动继续。
 
-接口及验证边界见 [工作台 API](docs/organizer-control-api.md)。离线回归工具 `tools/verify_job_cancellation_http.py` 使用真实本地 HTTP、共享持久队列、注入的下载传输和实际整理引擎，不连接 Telegram、不复用生产会话。
+接口及验证边界见 [工作台 API](docs/organizer-control-api.md)。一个任务可配置 [多规则有序首命中分流](docs/organizer-routing.md)：未匹配或被拒绝不下载，不自动退回普通下载。离线回归工具 `tools/verify_job_cancellation_http.py` 使用真实本地 HTTP、共享持久队列、注入的下载传输和实际整理引擎，不连接 Telegram、不复用生产会话。
 
 ### Emby 评级与消息日期
 

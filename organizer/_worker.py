@@ -41,6 +41,20 @@ def main():
     safe_builtins["__import__"] = safe_import
     scope = {"__builtins__": safe_builtins, "safe_component": policy.safe_component, "xml_escape": policy.xml_escape}
     exec(compile(request["code"], "<organizer-rule>", "exec"), scope, scope)
+    action = request.get("action", "plan")
+    if action not in ("match", "plan"):
+        raise ValueError("Invalid worker action")
+    if policy.supports_match(request["code"]):
+        matcher = scope.get("match")
+        if not callable(matcher):
+            raise ValueError("Missing match function")
+        decision = policy.normalize_match(matcher(request["message"], request["options"]))
+        if action == "match" or decision["status"] != "matched":
+            sys.stdout.write(json.dumps({"decision": decision}, ensure_ascii=False, allow_nan=False))
+            return
+    elif action == "match":
+        sys.stdout.write(json.dumps({"decision": {"status": "unsupported", "reason": "Rule has no match entry point"}}))
+        return
     parsed = scope["parse"](request["message"], request["options"])
     if not isinstance(parsed, dict):
         raise ValueError("parse must return a JSON object")
