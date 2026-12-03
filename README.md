@@ -1,293 +1,337 @@
-
 <h1 align="center">Telegram Media Downloader</h1>
 
+<p align="center">Telegram downloads · Editable rules · Durable jobs · Media archive workbench</p>
+
 <p align="center">
-<a href="https://deepwiki.com/tangyoha/telegram_media_downloader"><img alt="DeepWiki" src="https://img.shields.io/badge/DeepWiki-Documentation-blue"></a>
-<a href="https://github.com/tangyoha/telegram_media_downloader/actions"><img alt="Unittest" src="https://github.com/tangyoha/telegram_media_downloader/workflows/Unittest/badge.svg"></a>
-<a href="https://codecov.io/gh/tangyoha/telegram_media_downloader"><img alt="Coverage Status" src="https://codecov.io/gh/tangyoha/telegram_media_downloader/branch/master/graph/badge.svg"></a>
-<a href="https://github.com/tangyoha/telegram_media_downloader/blob/master/LICENSE"><img alt="License: MIT" src="https://black.readthedocs.io/en/stable/_static/license.svg"></a>
-<a href="https://github.com/python/black"><img alt="Code style: black" src="https://img.shields.io/badge/code%20style-black-000000.svg"></a>
-<a href="https://github.com/tangyoha/telegram_media_downloader/releases">
-<img alt="Code style: black" src="https://img.shields.io/github/v/release/tangyoha/telegram_media_downloader?display_name=tag"></a>
+  <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue.svg"></a>
+  <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white">
+  <img alt="Flask + JavaScript" src="https://img.shields.io/badge/Web-Flask%20%2B%20JavaScript-147D92">
+  <img alt="Linux / POSIX" src="https://img.shields.io/badge/Platform-Linux%20%2F%20POSIX-555555">
 </p>
 
-<h3 align="center">
-  <a href="./README_CN.md">中文</a><span> · </span>
-  <a href="https://github.com/tangyoha/telegram_media_downloader/discussions/categories/ideas">Feature request</a>
-  <span> · </span>
-  <a href="https://github.com/tangyoha/telegram_media_downloader/issues">Report a bug</a>
-  <span> · </span>
-  Support: <a href="https://github.com/tangyoha/telegram_media_downloader/discussions">Discussions</a>
-  <span> & </span>
-  <a href="https://t.me/TeegramMediaDownload">Telegram Community</a>
-</h3>
+<p align="center">
+  <a href="./README_CN.md">简体中文</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#configuration">Configuration</a> ·
+  <a href="#workflow">Workflow</a> ·
+  <a href="#development">Development</a>
+</p>
 
 ## Overview
-> Support two default running
 
-* The robot is running, and the command `download` or `forward` is issued from the robot
+Built on [tangyoha/telegram_media_downloader](https://github.com/tangyoha/telegram_media_downloader), this fork adds an **Organizer media workbench** to the original downloader and Telegram Bot:
 
-* Download as a one-time download tool
+```text
+Telegram channel / group / message
+    → Complete message group and caption
+    → Filtering, rule matching, author checks and output preview
+    → Durable job queue → Media download
+    → Rule-driven organization → Media, posters, NFO / TXT / JSON
+    → Archive search, source inspection and plugin actions
+```
 
-### UI
+The workbench uses **Flask and plain JavaScript / CSS**. Frontend assets ship with the repository; no Node.js build or external CDN is required to run it. Ordinary downloads and organized archives can coexist. The original download page remains available at `/legacy/`.
 
-#### Web page
+> **Fresh installations:** The public repository includes the Emby package's backend, cards and option definitions, but **not users' private Emby organization rules**. An administrator must create or import a rule before assigning it to a channel. Building or upgrading an image does not replace saved rules, their history or jobs already pinned to a version.
 
-> After running, open a browser and visit `localhost:5000`
-> If it is a remote machine, you need to configure web_host: 0.0.0.0
+## Features
 
+### 1. Seven-page media workbench
 
-<img alt="Code style: black" style="width:100%; high:60%;" src="./screenshot/web_ui.gif"/>
+- **Overview:** Runtime health, job and archive statistics, recent jobs and events.
+- **Listening tasks:** Channel / group settings, media and expression filters, ordinary downloads or rule-driven organization, author policies, ordered rules and explicit historical backfills.
+- **Download queue:** Actual byte progress and speed, grouped by channel and message; status filters, retry, global pause / resume and per-job cancellation. Unknown byte progress stays unknown.
+- **Archives:** Cards and details, full-library search, combined multi-select filters, sorting, pagination, source links and controlled directory deletion.
+- **Rules and plugin settings:** Script editing, static validation, saved-rule caption previews, immutable version history and rollback, package association and separate package settings.
+- **Project settings:** Redacted configuration editing, revision conflict checks and an apply-settings program restart.
+- **Logs:** Runtime events, level filters and search within the current logs.
 
-### Robot
+### 2. Existing download and Bot capabilities
 
-> Need to configure bot_token, please refer to [Documentation](https://github.com/tangyoha/telegram_media_downloader/wiki/How-to-Download-Using-Robots)
+- Audio, video, photos, documents, voice, video notes and animations, plus optional text-message saving.
+- Custom ordinary-download filenames and directory layouts, expression filters, and `socks4` / `socks5` / `http` proxies.
+- Existing Bot download, forwarding and forwarding-listener commands, plus optional `rclone` / `aligo` uploads. Each integration needs its own configuration.
+- Downloads use an authorized user account's existing access. This project cannot join private groups for you, recover deleted content or bypass account access permissions. Archive only content you are entitled to save.
 
-<img alt="Code style: black" style="width:60%; high:30%; " src="./screenshot/bot.gif"/>
+### 3. Durable jobs, polling and bounded backfills
 
-### Support
+Organizer jobs, events, source cursors and pinned policies are persisted in SQLite. Listening uses **bounded polling**, not Telegram push callbacks. Newly listened sources start at the current message edge rather than automatically scanning their history.
 
-| Category             | Support                                          |
-| -------------------- | ------------------------------------------------ |
-| Language             | `Python 3.7` and above                           |
-| Download media types | audio, document, photo, video, video_note, voice |
+Workbench-created tasks require explicit message-ID or date bounds for historical downloads, subject to scan limits. Imported legacy tasks retain their existing startup-resume behavior. Job snapshots preserve the selected rule version and parameters across retries.
 
-### Version release plan
+Queued jobs cancel immediately; active jobs first become `cancelling`, then `cancelled` only after the operation actually stops. Publication already in progress cannot safely be cancelled. Cancellation does not delete cached media, archives or Telegram messages. Cancelling a backfill does not cascade to the independent message jobs it has already created.
 
-* [v2.2.0](https://github.com/tangyoha/telegram_media_downloader/issues/2)
+### 4. Editable rules and ordered first-match routing
 
-## Installation
+- Rules implement `parse(message, options)` and `plan(message, parsed, options)`, declaring relative output paths, media references and text files without receiving arbitrary filesystem or network capabilities.
+- A plugin package can own several independent rules. Each keeps a stable ID, editable code and immutable versions; queued jobs are not silently upgraded after edits.
+- A listening task can try **up to eight rules in order**. Only a normal `unmatched` result proceeds to the next rule. Rejection, exceptions or a selected rule's validation failure do not fall through to a looser rule.
+- If no rule matches or a policy rejects the message, **no media is downloaded and there is no fallback to ordinary downloading**. Author allowlists belong to individual rules, not Telegram senders.
+- Static validation does not execute code. Caption previews use saved rules only and do not download or publish files.
 
-For *nix os distributions with `make` availability
+See [routing](./docs/organizer-routing.md), [plugin development](./docs/organizer-plugin-development.md) and the [domain engine](./organizer/README.md).
 
-```sh
-git clone https://github.com/tangyoha/telegram_media_downloader.git
+### 5. Full-library queries and plugin batch actions
+
+Search, filter and sort run **before pagination**, across all authorized local archive records. Search covers titles, authors, filenames, saved descriptions, sources and package-provided fields. Source type, specific source, package and rule filters combine with **AND across dimensions and OR within each multi-select**.
+
+Sort by first archive time, committed media bytes or package-specific metrics. Unknown values remain distinct from zero. The Emby package adds rating search, total-reaction sorting / range filters, reaction-known / unknown filters and per-item or whole-package reaction refresh.
+
+**“Refresh all archived reaction counts” includes every archive belonging to that package and its associated rules, regardless of the current filters or page.** It requires a scope preview and confirmation, then exposes persistent progress, rate-limit waits, partial failures and cancellation. It updates source metadata without downloading, reorganizing media or rerunning historical rules. Interrupted batch actions do not automatically replay network requests after restart.
+
+See [archive queries and actions](./docs/archive-query-actions.md).
+
+### 6. Controlled publication and package boundaries
+
+The engine validates plans, media completeness and relative paths before publication. It prefers hardlinks and falls back to copying across filesystems; it does not move away or rewrite the input media. Repeated processing of the same source reuses an archive. Caption-only changes to known sources can refresh metadata using already archived media, without downloading video again. Source disappearance never automatically deletes archives.
+
+Installed rules determine Emby NFO files, posters, message sidecars and directory layouts. The Emby package supplies rating options, archive cards, source information and reaction actions; the host does not force every plugin into an Emby layout.
+
+Deletion requires explicit confirmation and the current archive revision. It removes only the selected managed work directory, not sibling works, input caches or remote messages. **Additional sidecars inside that selected directory are also deleted.**
+
+Rules run with AST allowlists, a separate restricted process, timeouts and resource limits. This is **not a complete sandbox for arbitrary hostile Python**; rule editing is for trusted administrators only.
+
+See the [engine's integrity guarantees and limits](./organizer/README.md) and [package ownership](./docs/organizer-plugin-packages.md).
+
+## Quick Start
+
+### Requirements
+
+- Linux / NAS with Docker and Docker Compose is recommended. The Organizer engine requires **Python 3.11+** and POSIX facilities such as file locks.
+- Commands below use `docker compose`. A standalone Compose v2 installation can use `docker-compose` instead.
+- `Dockerfile.organizer` layers this repository's source onto the upstream downloader image and must be built locally. **Pulling upstream `latest` alone does not install this fork's workbench.**
+- Existing deployments must retain their own mounts, configuration, sessions, rules and state paths. Do not replace production Compose files with the example blindly.
+
+### 1. Clone and prepare directories
+
+```bash
+git clone https://github.com/Dragon-son/telegram_media_downloader.git
 cd telegram_media_downloader
-make install
+mkdir -p downloads organized log sessions temp rclone organizer-state-live
 ```
 
-For Windows which doesn't have `make` inbuilt
+Edit `config.yaml` with your actual `api_id` and `api_hash`; see [Configuration](#configuration). A fresh installation can start with `chat: []` and add tasks after signing in. Ensure the container process can read / write the required configuration, session, state and output paths; do not use blanket `777` permissions.
 
-```sh
-git clone https://github.com/tangyoha/telegram_media_downloader.git
-cd telegram_media_downloader
-pip3 install -r requirements.txt
+### 2. Build and check configuration offline
+
+```bash
+docker compose -f compose.organizer.yaml build
+docker compose -f compose.organizer.yaml run --rm telegram_media_downloader \
+  python organizer_entrypoint.py --check
 ```
 
-## Docker
-> For more detailed installation tutorial, please check the wiki
+`--check` validates credential formats, proxy settings and the session-directory location. It **does not connect to Telegram or prove the credentials are valid or the account is logged in**.
 
-Make sure you have **docker** and **docker-compose** installed
-```sh
-docker pull tangyoha/telegram_media_downloader:latest
-mkdir -p ~/app && mkdir -p ~/app/log/ && cd ~/app
-wget https://raw.githubusercontent.com/tangyoha/telegram_media_downloader/master/docker-compose.yaml -O docker-compose.yaml
-wget https://raw.githubusercontent.com/tangyoha/telegram_media_downloader/master/config.yaml -O config.yaml
-wget https://raw.githubusercontent.com/tangyoha/telegram_media_downloader/master/data.yaml -O data.yaml
-# vi config.yaml and docker-compose.yaml
-vi config.yaml
+### 3. Authorize in your local terminal
 
-# The first time you need to start the foreground
-# enter your phone number and code, then exit(ctrl + c)
-docker-compose run --rm telegram_media_downloader
-
-# After performing the above operations, all subsequent startups will start in the background
-docker-compose up -d
-
-# Upgrade
-docker pull tangyoha/telegram_media_downloader:latest
-cd ~/app
-docker-compose down
-docker-compose up -d
+```bash
+docker compose -f compose.organizer.yaml run --rm -it telegram_media_downloader \
+  python organizer_entrypoint.py --login
 ```
 
-## Upgrade installation
+Enter your phone number, Telegram code and two-step verification password, if applicable, in your own terminal. This mode authorizes only the user account and exits without starting downloads, the Bot or listeners. The session is saved at `./sessions/media_downloader.session`.
 
-```sh
-cd telegram_media_downloader
-pip3 install -r requirements.txt
+**Never send codes, passwords, API hashes or session files to chat, public logs or third-party session generators.** Login and online operation share an exclusive session lock. Stop an existing instance before authorizing the same session.
+
+### 4. Start the service
+
+```bash
+docker compose -f compose.organizer.yaml up -d
+docker compose -f compose.organizer.yaml ps
+docker compose -f compose.organizer.yaml logs --tail=100 telegram_media_downloader
 ```
+
+Open `http://<server-ip>:5000/`, or the host port you configured. If changing the internal `web_port`, also update the mapping target. Ordinary `compose run` does not publish service ports; use `up -d` for the persistent web service.
+
+- With `web_login_secret` configured, sign in using that password.
+- Otherwise, obtain the one-time initialization token from the private `./organizer-state-live/bootstrap.token` file and set a password of **at least 12 characters** in the setup form. APIs and logs never return the token.
+- An empty password does not make the workbench anonymous. The legacy page at `/legacy/` has separate authentication and also needs a password and restricted access.
+- Container health reads private runtime evidence and checks the account, worker / poller and configured Bot. An HTTP page responding does not by itself prove a Telegram connection.
+
+### 5. Replace an account or upgrade safely
+
+Stop the online instance before explicitly backing up and replacing its user session:
+
+```bash
+docker compose -f compose.organizer.yaml stop telegram_media_downloader
+docker compose -f compose.organizer.yaml run --rm -it telegram_media_downloader \
+  python organizer_entrypoint.py --login --replace-session
+docker compose -f compose.organizer.yaml up -d
+```
+
+`--replace-session` backs up only the target user session and its SQLite companion files; it does not clear the whole sessions directory or delete Bot sessions. Before upgrades, back up configuration, complete control state and sessions. Stop the service for a consistent snapshot and preserve SQLite file families. Image upgrades do not upgrade saved rules; do not clear `organizer-state-live` to apply a release.
 
 ## Configuration
 
-All the configurations are  passed to the Telegram Media Downloader via `config.yaml` file.
+### Minimal starting configuration
 
-**Getting your API Keys:**
-The very first step requires you to obtain a valid Telegram API key (API id/hash pair):
-
-1. Visit  [https://my.telegram.org/apps](https://my.telegram.org/apps)  and log in with your Telegram Account.
-2. Fill out the form to register a new Telegram application.
-3. Done! The API key consists of two parts:  **api_id**  and  **api_hash**.
-
-**Getting chat id:**
-
-**1. Using web telegram:**
-
-1. Open <https://web.telegram.org/?legacy=1#/im>
-
-2. Now go to the chat/channel and you will see the URL as something like
-   - `https://web.telegram.org/?legacy=1#/im?p=u853521067_2449618633394` here `853521067` is the chat id.
-   - `https://web.telegram.org/?legacy=1#/im?p=@somename` here `somename` is the chat id.
-   - `https://web.telegram.org/?legacy=1#/im?p=s1301254321_6925449697188775560` here take `1301254321` and add `-100` to the start of the id => `-1001301254321`.
-   - `https://web.telegram.org/?legacy=1#/im?p=c1301254321_6925449697188775560` here take `1301254321` and add `-100` to the start of the id => `-1001301254321`.
-
-**2. Using bot:**
-
-1. Use [@username_to_id_bot](https://t.me/username_to_id_bot) to get the chat_id of
-    - almost any telegram user: send username to the bot or just forward their message to the bot
-    - any chat: send chat username or copy and send its joinchat link to the bot
-    - public or private channel: same as chats, just copy and send to the bot
-    - id of any telegram bot
-
-### config.yaml
+Obtain your API ID / Hash from [my.telegram.org/apps](https://my.telegram.org/apps). Use a positive integer API ID. Login validation requires a 32-character hexadecimal API hash. Replace both the API hash and web-password placeholders below; use a random web password of at least 12 characters.
 
 ```yaml
-api_hash: your_api_hash
-api_id: your_api_id
-chat:
-- chat_id: telegram_chat_id
-  last_read_message_id: 0
-  download_filter: message_date >= 2022-12-01 00:00:00 and message_date <= 2023-01-17 00:00:00
-- chat_id: telegram_chat_id_2
-  last_read_message_id: 0
-# note we remove ids_to_retry to data.yaml
-ids_to_retry: []
-media_types:
-- audio
-- document
-- photo
-- video
-- voice
-- animation #gif
+api_id: 12345678
+api_hash: "replace_with_your_api_hash"
+bot_token: ""                       # Optional; obtain from BotFather
+allowed_user_ids: ["me"]             # Bot permissions
+chat: []                             # Add tasks through the workbench
+
+media_types: [audio, video, photo, document, voice, video_note, animation]
 file_formats:
-  audio:
-  - all
-  document:
-  - pdf
-  - epub
-  video:
-  - mp4
-save_path: D:\telegram_media_downloader
-file_path_prefix:
-- chat_title
-- media_datetime
-upload_drive:
-  # required
-  enable_upload_file: true
-  # required
-  remote_dir: drive:/telegram
-  # required
-  upload_adapter: rclone
-  # option,when config upload_adapter rclone then this config are required
-  rclone_path: D:\rclone\rclone.exe
-  # option
-  before_upload_file_zip: True
-  # option
-  after_upload_file_delete: True
-hide_file_name: true
-file_name_prefix:
-- message_id
-- file_name
-file_name_prefix_split: ' - '
-max_download_task: 5
-web_host: 127.0.0.1
-web_port: 5000
-language: EN
-web_login_secret: 123
-allowed_user_ids:
-- 'me'
-date_format: '%Y_%m'
+  audio: [all]
+  document: [all]
+  video: [all]
+
+save_path: /app/downloads
+file_path_prefix: [chat_title, media_datetime]
+file_name_prefix: [message_id, file_name]
+file_name_prefix_split: " - "
+date_format: "%Y_%m"
 enable_download_txt: false
+
+max_download_task: 5
+max_concurrent_transmissions: 10
+web_host: 0.0.0.0
+web_port: 5000
+web_login_secret: "replace_with_a_long_random_password" # Must replace; also protects legacy UI
+language: ZH
+log_level: INFO
 ```
 
-- **api_hash**  - The api_hash you got from telegram apps
-- **api_id** - The api_id you got from telegram apps
-- **bot_token** - Your bot token
-- **chat** - Chat list
-  - `chat_id` -  The id of the chat/channel you want to download media. Which you get from the above-mentioned steps.
-  - `download_filter` - Download filter, see [How to use Filter](https://github.com/tangyoha/telegram_media_downloader/wiki/How-to-use-Filter)
-  - `last_read_message_id` - If it is the first time you are going to read the channel let it be `0` or if you have already used this script to download media it will have some numbers which are auto-updated after the scripts successful execution. Don't change it.
-  - `ids_to_retry` - `Leave it as it is.` This is used by the downloader script to keep track of all skipped downloads so that it can be downloaded during the next execution of the script.
-- **media_types** - Type of media to download, you can update which type of media you want to download it can be one or any of the available types.
-- **file_formats** - File types to download for supported media types which are `audio`, `document` and `video`. Default format is `all`, downloads all files.
-- **save_path** - The root directory where you want to store downloaded files.
-- **file_path_prefix** - Store file subfolders, the order of the list is not fixed, can be randomly combined.
-  - `chat_title`      - Channel or group title, it will be chat id if not exist title.
-  - `media_datetime`  - Media date.
-  - `media_type`      - Media type, also see `media_types`.
-- **upload_drive** - You can upload file to cloud drive.
-  - `enable_upload_file` - Enable upload file, default `false`.
-  - `remote_dir` - Where you upload, like `drive_id/drive_name`.
-  - `upload_adapter` - Upload file adapter, which can be `rclone`, `aligo`. If it is `rclone`, it supports all `rclone` servers that support uploading. If it is `aligo`, it supports uploading `Ali cloud disk`.
-  - `rclone_path` - RClone exe path, see [How to use rclone](https://github.com/tangyoha/telegram_media_downloader/wiki/Rclone)
-  - `before_upload_file_zip` - Zip file before upload, default `false`.
-  - `after_upload_file_delete` - Delete file after upload success, default `false`.
-- **file_name_prefix** - Custom file name, use the same as **file_path_prefix**
-  - `message_id` - Message id
-  - `file_name` - File name (may be empty)
-  - `caption` - The title of the message (may be empty)
-- **file_name_prefix_split** - Custom file name prefix symbol, the default is `-`
-- **max_download_task** - Maximum number of parallel download tasks (default: 5). When the Organizer runtime is enabled, this also controls how many durable queue jobs may be processed at once. After saving changes in Project Settings, use the restart-program button to apply them: Python is re-executed in place without restarting the container or accessing the Docker socket. The web UI and active downloads may be briefly interrupted; durable jobs follow the existing recovery rules. Reconnect using the new address if the listening host or port changed. Explicit offline-management mode does not support this action.
-- **max_concurrent_transmissions** - Telegram file-transfer concurrency; it is not the number of queued jobs processed at once. Increase `max_download_task` to run more queue jobs simultaneously.
-- **hide_file_name** - Whether to hide the web interface file name, default `false`
-- **web_host** - Web host
-- **web_port** - Web port
-- **language** - Application language, the default is English (`EN`), optional `ZH`(Chinese),`RU`,`UA`
-- **web_login_secret** - Web page login password, if not configured, no login is required to access the web page
-- **log_level** - see `logging._nameToLevel`.
-- **forward_limit** - Limit the number of forwards per minute, the default is 33, please do not modify this parameter by default.
-- **allowed_user_ids** - Who is allowed to use the robot? The default login account can be used. Please add single quotes to the name with @.
-- **date_format** Support custom configuration of media_datetime format in file_path_prefix.see [python-datetime](https://docs.python.org/3/library/datetime.html)
-- **enable_download_txt** Enable download txt file, default `false`
+- `max_download_task`: Parallel download jobs, including Organizer durable-queue workers.
+- `max_concurrent_transmissions`: Telegram file-transfer concurrency, not the number of simultaneous queue jobs.
+- `save_path`: Download root. Organizer input caches live under `.organizer-cache/<numeric-chat-id>/`; each task's `output_dir` separately selects the archive destination.
+- `file_path_prefix` / `file_name_prefix`: Ordinary-download naming. Rule plans determine final organized layouts.
+- After saving project settings, apply changes requiring restart with the workbench's restart-program button. Python is re-executed in place without restarting the container or accessing a Docker socket. Web access and active transfers may be briefly interrupted. Use the new address after changing the listening host or port.
 
-## Execution
+### Sources and proxies
 
-```sh
-python3 media_downloader.py
-```
+Use `me` for Saved Messages, `@username` for public channels, or an accessible numeric chat ID / Telegram message link. Private channel / supergroup links often use `https://t.me/c/<internal-id>/<message-id>` with a numeric chat ID prefixed by `-100`. **That prefix alone does not distinguish a channel from a supergroup.**
 
-All downloaded media will be stored at the root of `save_path`.
-The specific location reference is as follows:
-
-The complete directory of video download is: `save_path`/`chat_title`/`media_datetime`/`media_type`.
-The order of the list is not fixed and can be randomly combined.
-If the configuration is empty, all files are saved under `save_path`.
-
-## Proxy
-
-`socks4, socks5, http` proxies are supported in this project currently. To use it, add the following to the bottom of your `config.yaml` file
+Enable / disable tasks, listening, filters, media types, authors, output paths and routing on the listening-tasks page. Package-specific options are declared by their package.
 
 ```yaml
 proxy:
   scheme: socks5
-  hostname: 127.0.0.1
-  port: 1234
-  username: your_username(delete the line if none)
-  password: your_password(delete the line if none)
+  hostname: 192.168.1.10
+  port: 7890
+  # Add username / password only if authentication is required
 ```
 
-If your proxy doesn’t require authorization you can omit username and password. Then the proxy will automatically be enabled.
+Inside a container, `127.0.0.1` means that container, not the host. The proxy must be reachable from the container network.
 
-## Contributing
+### Entrypoints and environment variables
 
-### Contributing Guidelines
+- `organizer_entrypoint.py`: Online by default. Supports `--config`, `--data`, `--state-dir`, `--sessions-dir`, `--host`, `--port` and mutually exclusive `--check` / `--login` / `--offline` modes.
+- `TDL_CONFIG`: Launcher configuration path; `/config/config.yaml` in the Compose example.
+- `TDL_ORGANIZER_STATE_DIR`: Control state; `/config/organizer-state-live` in the example.
+- `TDL_ORGANIZER_RUNTIME=1`: Enables the shared runtime when running the original downloader directly. The online workbench launcher enables it explicitly.
+- `TDL_ORGANIZER_POLL_SECONDS`: Poll interval, default 30 seconds.
+- `TZ`: `Asia/Shanghai` in the Compose example.
+- Host environment variables are not automatically passed through; add custom variables to the service environment or pass them explicitly.
+- The standalone offline `organizer_server.py` instead uses `ORGANIZER_CONFIG`, `ORGANIZER_STATE_DIR`, `ORGANIZER_HOST` and `ORGANIZER_PORT`. Its `--cookie-secure` / `ORGANIZER_COOKIE_SECURE` option enables Secure cookies for HTTPS deployments. Do not confuse the two entrypoints' environment variables.
 
-Read through our [contributing guidelines](https://github.com/tangyoha/telegram_media_downloader/blob/master/CONTRIBUTING.md) to learn about our submission process, coding rules and more.
+### Persistence and NAS deployments
 
-### Want to Help?
+Default mappings in [compose.organizer.yaml](./compose.organizer.yaml):
 
-Want to file a bug, contribute some code, or improve documentation? Excellent! Read up on our guidelines for [contributing](https://github.com/tangyoha/telegram_media_downloader/blob/master/CONTRIBUTING.md).
+- `./config.yaml`, `./data.yaml`: Configuration and original download progress under `/config/`; the example bind-mounts the repository directory there.
+- `./sessions/` → `/app/sessions/`: User / Bot sessions and exclusive locks.
+- `./organizer-state-live/` → `/config/organizer-state-live/`: Jobs, authentication state, rules, plugin settings, immutable snapshots and batch-action progress.
+- `./downloads/` → `/app/downloads/`: Ordinary downloads and Organizer input caches.
+- `./organized/` → `/app/tg_downloader/`: A possible per-task archive root.
+- `./log/`, `./temp/`, `./rclone/`: Logs, temporary transfers and rclone settings.
 
-### Code of Conduct
+Point media servers at task `output_dir` paths, not the entire download root or caches. Keep the output `.organizer/` index and each work's `.organizer-item.json` ownership marker. Do not mix manually managed files into a managed work directory. Treat hardlinked media as immutable: later in-place changes to the input file also affect the archive's shared inode.
 
-Help us keep Telegram Media Downloader open and inclusive. Please read and follow our [Code of Conduct](https://github.com/tangyoha/telegram_media_downloader/blob/master/CODE_OF_CONDUCT.md).
+Cross-filesystem publication falls back to copying. Multi-directory publication is not an OS-level atomic transaction across directories. Configure remote-mount availability, permissions and propagation yourself; **this fork does not implement the reference project's dedicated CD2 mount-loss guard**.
 
+## Workflow
 
-### Sponsor
+1. **Create or import a rule.** Select its package, validate and save, then preview a redacted caption matching the source format. Select ordinary downloading explicitly when no organization is needed.
+2. **Add a task.** Set the source, output root, filters and rule. Mixed-format channels can use ordered first-match rules with separate author policies and package options.
+3. **Backfill explicitly.** Supply message-ID / date bounds and a scan cap. Creating a task does not authorize an unrestricted history download.
+4. **Inspect the queue.** Check real transfer progress, skip reasons and errors; cancel / retry specific jobs. An accepted asynchronous request is not a completed operation.
+5. **Manage archives.** Search, combine filters, sort and inspect sources. Whole-package actions confirm their actual scope; deletion targets only an explicitly selected managed work directory.
 
-[PayPal](https://paypal.me/tangyoha?country.x=C2&locale.x=zh_XC)
+### Telegram Bot commands
 
+With `bot_token` and `allowed_user_ids` configured, the original downloader supports:
 
-## Star History
+- `/help`: Help.
+- `/get_info <message-link>`: Source information.
+- `/download`, `/forward`: Download / forward; send the command for its argument format.
+- `/listen_forward`: Forwarding listener.
+- `/add_filter`, `/set_language`, `/stop`: Filters, language and stopping Bot tasks.
+- Sending a Telegram message link or forwarding media: Download that item.
 
-[![Star History Chart](https://api.star-history.com/svg?repos=tangyoha/telegram_media_downloader&type=Date)](https://star-history.com/#tangyoha/telegram_media_downloader&Date)
+Bot-command tasks and the workbench's durable jobs / routing are not a single control protocol. Use workbench tasks for pinned rules and bounded history policies.
+
+<a id="development"></a>
+## Project Layout and Development
+
+```text
+telegram_media_downloader/
+├── organizer_entrypoint.py       # Online launcher, terminal login, offline checks
+├── organizer_server.py           # Standalone offline administration
+├── media_downloader.py           # Original downloads and shared runtime wiring
+├── organizer/                    # Rules, restricted execution, IO and publication
+├── organizer_control/            # Config, SQLite jobs, routing, queries and actions
+├── plugins/emby/                 # Package UI / API / options, not private rules
+├── module/
+│   ├── organizer_web.py          # Workbench authentication and HTTP API
+│   ├── templates/organizer.html  # Seven-page workbench
+│   └── static/organizer/         # Plain JS / CSS, no frontend build step
+├── docs/                        # API, plugin and integration contracts
+├── tests/                       # Engine, control, integration and frontend tests
+├── tools/                       # Isolated HTTP / runtime verification tools
+├── Dockerfile.organizer         # Workbench image
+└── compose.organizer.yaml       # Online workbench Compose example
+```
+
+### Offline development
+
+With compatible Python dependencies installed, prepare a separate development configuration and run:
+
+```bash
+python organizer_server.py --offline \
+  --config ./dev-config.yaml --state-dir ./organizer-state-dev \
+  --host 127.0.0.1 --port 5002
+```
+
+This entrypoint does not import the Telegram client or read sessions. Offline management is not an operational downloader. Offline mode still writes configuration, authentication and job state; it is not read-only. Never share its control-state directory with an online instance. Explicit offline mode cannot perform apply-settings program restarts. The original `requirements.txt` retains historical pins requiring Python compatibility care; prefer the Docker dependency environment for the complete application.
+
+### Tests
+
+From the repository root, install compatible runtime dependencies plus `pytest` / `mock`. Backend suites mix unittest and pytest cases, so `unittest discover` alone is not a complete regression run. The paths and import mode below handle duplicate test filenames and shared fixtures. Use temporary / injected data rather than production configuration or sessions:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 \
+PYTHONPATH=.:tests/organizer:tests/organizer_control:tests/integration \
+python -m pytest -q --import-mode=importlib -p no:cacheprovider \
+  tests/organizer tests/organizer_control tests/integration
+
+# Frontend DOM tests: Node.js 20+ and isolated jsdom dependencies
+npm install --prefix .cache/frontend-test-deps --no-save --package-lock=false jsdom@26
+NODE_PATH="$PWD/.cache/frontend-test-deps/node_modules" node --test tests/frontend/organizer.test.cjs
+```
+
+`Dockerfile.organizer-test` supplies test dependencies on the upstream image but does not copy source; mount a disposable source copy when using it. Missing-dependency skips are not passes. Synthetic transport tests do not establish a real Telegram download, media-server integration or production deployment.
+
+## Documentation and Security
+
+- [Engine API, file layouts and limits](./organizer/README.md)
+- [Control API and authentication](./docs/organizer-control-api.md)
+- [HTTP / domain contracts](./docs/organizer-contract.md)
+- [Ordered routing](./docs/organizer-routing.md)
+- [Plugin development](./docs/organizer-plugin-development.md)
+- [Packages, rule association and ownership](./docs/organizer-plugin-packages.md)
+- [Archive queries and batch actions](./docs/archive-query-actions.md)
+- [Telegram integration and history policy](./docs/telegram-integration-notes.md)
+
+Workbench writes require authentication, JSON and session CSRF. Rule editors must be trusted administrators. Use HTTPS reverse proxying and network access controls for remote access, and separately protect `/legacy/` and its endpoints. Do not publish runtime configuration, sessions, bootstrap tokens, private rules, queue databases or media.
+
+## Contributing and Acknowledgments
+
+Report issues and suggestions to [this fork's issue tracker](https://github.com/Dragon-son/telegram_media_downloader/issues). Read the [contribution guidelines](./CONTRIBUTING.md) and [code of conduct](./CODE_OF_CONDUCT.md) before contributing.
+
+Released under the [MIT License](./LICENSE). Thanks to [tangyoha/telegram_media_downloader](https://github.com/tangyoha/telegram_media_downloader) for the original downloader. The documentation structure draws inspiration from [bohe-bike/telegram_media_downloader](https://github.com/bohe-bike/telegram_media_downloader); all documented features and commands refer to this repository's implementation.

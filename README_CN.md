@@ -1,350 +1,340 @@
+<h1 align="center">Telegram Media Downloader</h1>
 
-<h1 align="center">电报资源下载</h1>
+<p align="center">Telegram 媒体下载 · 可编辑规则 · 持久任务队列 · 归档工作台</p>
 
 <p align="center">
-<a href="https://github.com/tangyoha/telegram_media_downloader/actions"><img alt="Unittest" src="https://github.com/tangyoha/telegram_media_downloader/workflows/Unittest/badge.svg"></a>
-<a href="https://codecov.io/gh/tangyoha/telegram_media_downloader"><img alt="Coverage Status" src="https://codecov.io/gh/tangyoha/telegram_media_downloader/branch/master/graph/badge.svg"></a>
-<a href="https://github.com/tangyoha/telegram_media_downloader/blob/master/LICENSE"><img alt="License: MIT" src="https://black.readthedocs.io/en/stable/_static/license.svg"></a>
-<a href="https://github.com/python/black"><img alt="Code style: black" src="https://img.shields.io/badge/code%20style-black-000000.svg"></a>
-<a href="https://github.com/tangyoha/telegram_media_downloader/releases">
-<img alt="Code style: black" src="https://img.shields.io/github/v/release/tangyoha/telegram_media_downloader?display_name=tag">
-</a>
+  <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue.svg"></a>
+  <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white">
+  <img alt="Flask + JavaScript" src="https://img.shields.io/badge/Web-Flask%20%2B%20JavaScript-147D92">
+  <img alt="Linux / POSIX" src="https://img.shields.io/badge/Platform-Linux%20%2F%20POSIX-555555">
 </p>
 
-<h3 align="center">
-  <a href="./README.md">English</a><span> · </span>
-  <a href="https://github.com/tangyoha/telegram_media_downloader/discussions/categories/ideas">新功能请求</a>
-  <span> · </span>
-  <a href="https://github.com/tangyoha/telegram_media_downloader/issues">报告bug</a>
-  <span> · </span>
-  帮助: <a href="https://github.com/tangyoha/telegram_media_downloader/discussions">讨论</a>
-  <span> & </span>
-  <a href="https://t.me/TeegramMediaDownload">电报讨论群</a>
-</h3>
+<p align="center">
+  <a href="./README.md">English</a> ·
+  <a href="#features">核心功能</a> ·
+  <a href="#quick-start">快速开始</a> ·
+  <a href="#configuration">配置说明</a> ·
+  <a href="#workflow">使用流程</a> ·
+  <a href="#development">开发与测试</a>
+</p>
 
-## 概述
+## 项目简介
 
-> 支持两种默认运行
+本项目基于 [tangyoha/telegram_media_downloader](https://github.com/tangyoha/telegram_media_downloader)，在原有下载器与 Bot 功能之上，增加了面向自托管媒体库的 **Organizer 媒体工作台**：
 
-* 机器人运行，从机器人下发命令`下载`或者`转发`
+```text
+Telegram 频道 / 群组 / 消息
+    → 完整消息组与文案
+    → 过滤、规则匹配、作者检查与输出预览
+    → 持久化任务队列 → 媒体下载
+    → 规则化整理 → 作品、海报、NFO / TXT / JSON
+    → 归档搜索、来源查看与插件专属操作
+```
 
-* 作为一个一次性的下载工具下载
+工作台采用 **Flask + 原生 JavaScript / CSS**，前端资源随仓库提供，不需要 Node.js 构建或外部 CDN。普通下载与规则化整理可以并存，原下载页面保留在 `/legacy/`。
 
-### 界面
+> **新安装请注意**：公开仓库包含 Emby 插件包的接口、卡片与参数定义，**不包含用户私有的 Emby 整理规则**。需要由管理员创建或导入自己的规则，再绑定监听任务。构建或升级镜像不会替换已有工作规则、历史版本或已排队任务。
 
-#### 网页
+<a id="features"></a>
+## 核心功能
 
-> 运行后打开浏览器访问`localhost:5000`
-> 如果是远程机器需要配置web_host: 0.0.0.0
+### 1. 七页面媒体工作台
 
+- **概览**：运行状态、队列与归档统计、最近任务和事件。
+- **监听任务**：频道 / 群组配置、媒体与表达式过滤、普通下载或规则整理、作者条件、多规则排序，以及显式历史补采。
+- **下载队列**：真实文件字节进度与速率，按频道和消息组聚合；任务状态筛选、重试、全局暂停 / 继续、逐任务取消。未知进度不会伪装为百分比。
+- **归档作品**：作品卡片与详情、全库搜索、多选组合筛选、排序、分页、来源链接与受控目录删除。
+- **整理规则与插件设置**：编辑脚本、静态校验、已保存规则的文案预览、版本历史与回退、规则所属插件和独立包设置。
+- **项目设置**：脱敏配置编辑、保存冲突检查，以及“重启程序并应用设置”。
+- **日志**：运行事件、级别筛选与当前日志搜索。
 
-<img alt="Code style: black" style="width:100%; high:60%;" src="./screenshot/web_ui.gif"/>
+### 2. 复用原下载能力
 
-### 机器人
+- 支持音频、视频、图片、文档、语音、视频消息和动画；可选保存纯文本消息。
+- 支持自定义文件名 / 目录层级、下载过滤表达式，以及 `socks4` / `socks5` / `http` 代理。
+- 保留 Bot 下载、转发、监听转发及 `rclone` / `aligo` 上传适配；这些能力需要各自配置。
+- 通过已授权的用户账号访问其有权限的频道或群组。项目不提供加入私有群、恢复已删除内容或绕过账号访问权限的能力；请仅归档有权保存的内容。
 
-> 需要配置bot_token,具体参考[文档](https://github.com/tangyoha/telegram_media_downloader/wiki/%E5%A6%82%E4%BD%95%E4%BD%BF%E7%94%A8%E6%9C%BA%E5%99%A8%E4%BA%BA%E4%B8%8B%E8%BD%BD)
+### 3. 持久队列、监听与有界补采
 
+- Organizer 的作业、事件、来源游标和固定策略保存到 SQLite，重启后可按原策略恢复或重试。
+- 监听采用**有界轮询**，不是 Telegram 推送回调。新监听从当前消息边缘开始，不默认扫描整个历史。
+- 工作台新建任务的历史下载需要显式指定消息 ID 或日期范围，并受扫描数量上限约束；导入的旧任务保留原有启动续传语义。
+- 取消排队任务立即生效；运行中的任务先进入“正在取消”，真实停止后才记为“已取消”。已进入整理发布阶段的任务不能中途取消。
+- 取消不删除缓存、已归档文件或远端消息；取消补采也不会自动取消它已经生成的独立消息任务。
 
-<img alt="Code style: black" style="width:60%; high:30%; " src="./screenshot/bot.gif"/>
+### 4. 可编辑规则与多规则首命中
 
-### 支持
+- 规则使用 `parse(message, options)` 与 `plan(message, parsed, options)` 协议，声明相对输出目录、媒体引用和文本文件；不直接获得媒体路径或任意文件 / 网络能力。
+- 同一插件包可关联多条独立规则，每条保留稳定 ID、自己的脚本和不可变历史版本。入队后固定版本与参数，编辑规则不改变历史任务。
+- 一个监听任务可按顺序配置**最多 8 条规则**；仅正常 `unmatched` 才尝试下一条，明确拒绝、异常或命中后校验失败不会被宽松规则兜底。
+- 全部未匹配或被拒绝时**不下载、不回退普通下载**。作者白名单属于具体规则，不等同于 Telegram 消息发送者。
+- 规则静态校验不执行代码；文案预览只运行已保存规则的解析与计划，不下载、不发布文件。
 
-| 类别         | 支持                                     |
-| ------------ | ---------------------------------------- |
-| 语言         | `Python 3.7` 及以上                      |
-| 下载媒体类型 | 音频、文档、照片、视频、video_note、语音 |
+详见 [多规则路由](./docs/organizer-routing.md)、[插件开发](./docs/organizer-plugin-development.md) 与 [领域引擎](./organizer/README.md)。
 
-### 版本发布计划
+### 5. 全库归档检索与插件批量功能
 
-* [v2.2.0](https://github.com/tangyoha/telegram_media_downloader/issues/2)
+- **先搜索、筛选、排序，再分页**，不是只筛选当前页面。可检索标题、作者、文件名、已有简介、来源及插件扩展字段。
+- 来源类型、具体来源、插件包和规则可组合：**不同维度 AND，同维度多选 OR**。
+- 支持首次归档时间、已提交媒体总大小和插件扩展指标排序；未知值与零明确区分。
+- Emby 包提供评级搜索、总反应数量排序 / 范围筛选、反应数据是否已获取筛选，以及单作品 / 全包反应刷新。
+- **“刷新全部归档作品反应数量”作用于该包及关联规则的全部归档，不受当前筛选和分页限制**。执行前预览数量并确认，执行后显示持久进度、限流等待、部分失败与取消状态。
+- 反应刷新仅更新来源元数据，不重新下载、不重排作品、不改写历史规则；意外中断的批量任务不会在重启后自动重放联网请求。
 
-## 安装
+详见 [归档查询与插件批量功能](./docs/archive-query-actions.md)。
 
-对于具有 `make` 可用性的 *nix 操作系统发行版
+### 6. 安全归档与插件包边界
 
-```sh
-git clone https://github.com/tangyoha/telegram_media_downloader.git
+- 发布前验证规则计划、媒体完整性与相对路径；优先硬链接，跨文件系统时退回复制，不搬走或改写下载源。
+- 同来源重跑复用已有作品；已知来源的纯文案更新可复用已归档媒体更新元数据，无需重新下载视频。源消息消失不会自动删档。
+- Emby 的 NFO、海报、消息副本和目录布局由所安装规则决定；包提供评级参数、来源与反应展示，不把 Emby 格式硬编码为所有规则的输出。
+- 归档删除要求明确确认和当前作品 revision，只作用于所选的受管理作品目录，不删除同消息的其他作品、原缓存或远端消息。**选中目录中的额外旁车文件也会一并删除。**
+- 规则采用 AST 白名单、独立受限进程与超时 / 资源限制，但**不是用于执行任意恶意 Python 的完整沙箱**，只允许可信管理员编辑。
+
+详见 [引擎完整性与限制](./organizer/README.md) 和 [插件包与数据归属](./docs/organizer-plugin-packages.md)。
+
+<a id="quick-start"></a>
+## 快速开始
+
+### 环境要求
+
+- 推荐在 Linux / NAS 上使用 Docker 与 Docker Compose；Organizer 引擎依赖 POSIX 文件锁等机制，Python 要求 **3.11+**。
+- 以下使用 `docker compose`。如果系统安装的是独立 Compose v2，可将其替换为 `docker-compose`。
+- `Dockerfile.organizer` 基于上游下载器镜像叠加本仓库源码，需在本地构建。**单独拉取上游 `latest` 不会获得本项目的工作台功能。**
+- 已有部署应保留自己的挂载、配置、会话、规则和状态目录，不要直接用示例覆盖生产 Compose。
+
+### 1. 克隆并准备目录
+
+```bash
+git clone https://github.com/Dragon-son/telegram_media_downloader.git
 cd telegram_media_downloader
-make install
+mkdir -p downloads organized log sessions temp rclone organizer-state-live
 ```
 
-对于没有内置 `make` 的 Windows
+编辑仓库中的 `config.yaml`，填写真实 `api_id` 与 `api_hash`，参考下方[配置说明](#configuration)。新安装可先使用 `chat: []`，登录工作台后再创建任务。确保容器进程对配置、会话、状态和输出目录有必要的读写权限，不要用全目录 `777` 代替权限配置。
 
-```sh
-git clone https://github.com/tangyoha/telegram_media_downloader.git
-cd telegram_media_downloader
-pip3 install -r requirements.txt
-```
-## Docker容器
-> 更详细安装教程请查看wiki
+### 2. 构建与离线配置检查
 
-确保安装了 **docker** 和 **docker-compose**
-```sh
-docker pull tangyoha/telegram_media_downloader:latest
-mkdir -p ~/app && mkdir -p ~/app/log/ && cd ~/app
-wget https://raw.githubusercontent.com/tangyoha/telegram_media_downloader/blob/master/docker-compose.yaml -O docker-compose.yaml
-wget https://raw.githubusercontent.com/tangyoha/telegram_media_downloader/blob/master/config.yaml -O config.yaml
-wget https://raw.githubusercontent.com/tangyoha/telegram_media_downloader/blob/master/data.yaml -O data.yaml
-# vi config.yaml and docker-compose.yaml
-vi config.yaml
-
-# 第一次需要前台启动
-# 输入你的电话号码和密码，然后退出(ctrl + c)
-docker-compose run --rm telegram_media_downloader
-
-# 执行完以上操作后，后面的所有启动都在后台启动
-docker-compose up -d
-
-＃ 升级
-docker pull tangyoha/telegram_media_downloader:latest
-cd ~/app
-docker-compose down
-docker-compose up -d
+```bash
+docker compose -f compose.organizer.yaml build
+docker compose -f compose.organizer.yaml run --rm telegram_media_downloader \
+  python organizer_entrypoint.py --check
 ```
 
-## Organizer 工作台：在线启动与登录
+`--check` 检查 API 凭据格式、代理配置和会话目录位置，**不连接 Telegram，不证明凭据可用或账号已登录**。
 
-`Dockerfile.organizer` 构建的工作台镜像默认启动 `organizer_entrypoint.py`，连接 Telegram 并启用整理运行时，不再默认启动离线管理服务。使用 `compose.organizer.yaml` 时可设置 `COMPOSE_FILE=compose.organizer.yaml`；已有部署请保留自己的配置、会话、下载目录和 `organizer-state-live` 挂载，不要直接覆盖为示例路径。
+### 3. 在本机终端完成首次登录
 
-```sh
-export COMPOSE_FILE=compose.organizer.yaml
-docker compose build
-# 只验证配置，不连接 Telegram，也不创建或更换 session
-docker compose run --rm telegram_media_downloader python organizer_entrypoint.py --check
-# 首次登录：只授权用户账号，不启动下载、机器人或监听
-docker compose run --rm -it telegram_media_downloader python organizer_entrypoint.py --login
-# 登录完成后启动在线服务
-docker compose up -d
+```bash
+docker compose -f compose.organizer.yaml run --rm -it telegram_media_downloader \
+  python organizer_entrypoint.py --login
 ```
 
-在自己的 NAS/服务器终端输入手机号、Telegram 验证码和两步验证密码；不要把这些内容发到聊天、日志或第三方 session 生成器。用户会话保存于挂载的 `sessions/media_downloader.session`，后台缺少有效会话时会提示先使用 `-it --login`，不会静默进入离线模式。
+在自己的终端输入手机号、Telegram 验证码与两步验证密码（如有）。此模式只授权用户账号，完成后退出，不启动下载、Bot 或监听。会话保存在 `./sessions/media_downloader.session`。
 
-更换账号或会话时，先停止在线实例，再显式备份并重新登录：
+**不要将验证码、密码、API Hash 或 session 发到聊天、公开日志或第三方 session 生成器。** 同一会话只能由一个登录 / 在线实例持锁使用；已有服务运行时先停止它。
 
-```sh
-docker compose stop telegram_media_downloader
-docker compose run --rm -it telegram_media_downloader python organizer_entrypoint.py --login --replace-session
-docker compose up -d
+### 4. 后台启动
+
+```bash
+docker compose -f compose.organizer.yaml up -d
+docker compose -f compose.organizer.yaml ps
+docker compose -f compose.organizer.yaml logs --tail=100 telegram_media_downloader
 ```
 
-`--replace-session` 只备份目标用户会话及其 SQLite 附属文件，不清空整个 `sessions` 目录，不删除机器人会话。登录与在线服务使用同一排他锁；出现会话占用时，先停止占用实例，不要并行登录。默认前台启动 `docker compose run --rm -it telegram_media_downloader` 也支持原生首次授权；`--login` 则保证授权后直接退出，不执行媒体任务。
+访问 `http://<服务器IP>:5000/`。这是 Compose 示例的默认端口；修改宿主端口映射后使用相应地址；若修改容器内部的 `web_port`，也须同步调整映射目标。普通 `compose run` 不发布服务端口，常驻网页请使用 `up -d`。
 
-确实需要隔离的离线管理时才显式指定：
+- 设置了 `web_login_secret`：使用该密码登录工作台。
+- 未设置：从私有状态文件 `./organizer-state-live/bootstrap.token` 取得一次性初始化令牌，在初始化表单设置**至少 12 字符**的密码。令牌不会通过网页 API 或日志返回。
+- 工作台不是“密码留空即可匿名访问”；旧页面 `/legacy/` 的认证是独立机制，也必须设置密码并限制访问。
+- 容器健康检查读取私有运行状态文件，检查账号、worker / poller 及已配置 Bot 的就绪情况；HTTP 页面能打开不等于 Telegram 已连接。
 
-```sh
-docker compose run --rm --service-ports telegram_media_downloader python organizer_entrypoint.py --offline
+### 5. 更换账号与升级
+
+更换账号时，先停止在线实例，再显式备份并重新登录：
+
+```bash
+docker compose -f compose.organizer.yaml stop telegram_media_downloader
+docker compose -f compose.organizer.yaml run --rm -it telegram_media_downloader \
+  python organizer_entrypoint.py --login --replace-session
+docker compose -f compose.organizer.yaml up -d
 ```
 
-此模式不读取 Telegram 会话，也不表示账号已连接。普通 `compose run` 默认不发布服务端口；持续使用网页请用 `compose up -d`。
+`--replace-session` 只备份目标用户 session 及其 SQLite 附属文件，不清空整个会话目录，不删除 Bot 会话。升级前备份配置、完整控制状态与会话；需要一致快照时先停服务，并保存 SQLite 的完整文件族。升级镜像不等于升级已保存规则，不应重建或清空 `organizer-state-live` 来“应用更新”。
 
-### 保存设置并重启程序
+<a id="configuration"></a>
+## 配置说明
 
-在“项目设置”保存更改后，可点击“重启程序并应用设置”。程序会停止工作任务、保存进度并释放 Telegram 会话锁，再原地重新执行 Python、读取已保存配置；容器保持运行，不依赖 Docker 自动重启，也不需要挂载 Docker socket。存在未保存的设置时，按钮会提示先保存。
+### 最小起步配置
 
-重启期间网页和正在进行的下载可能短暂中断；持久队列按既有恢复规则处理，并非保证下载无缝继续。网页只有检测到新的程序启动标识才确认重启完成；若更改了监听地址或端口，需要通过新地址重新访问。显式离线管理模式不支持此操作。
-
-离线验收工具 `tools/verify_program_restart_http.py` 在禁用自动重启、无网络的临时容器中使用真实启动器及 HTTP 接口，仅注入 Telegram 传输，不读取生产会话；验证 Python 原地重启、配置重新加载以及容器 ID、主机 PID、启动时间和重启计数不变。
-
-### 取消单个下载任务
-
-工作台的下载队列支持按真实任务 ID 取消，不必暂停整个下载器。排队任务立即标记“已取消”；运行或下载中的任务先显示“正在取消”，实际停止后才显示“已取消”。展开消息组可分别操作子任务，传输卡片也会为有可靠任务身份的下载提供入口。全局“暂停下载 / 继续下载”仍保留。
-
-取消不会删除已下载文件、未完成缓存、整理作品或 Telegram 消息，也不会取消其他任务。已进入原子发布的“整理中”任务不可中途取消，避免留下半份作品；界面会明确提示。取消历史补采仅停止该批次后续扫描，已经生成的独立消息任务需分别取消。取消记录保留在历史中，可用“已取消”状态筛选，重启不会自动继续。
-
-接口及验证边界见 [工作台 API](docs/organizer-control-api.md)。一个任务可配置 [多规则有序首命中分流](docs/organizer-routing.md)：未匹配或被拒绝不下载，不自动退回普通下载。离线回归工具 `tools/verify_job_cancellation_http.py` 使用真实本地 HTTP、共享持久队列、注入的下载传输和实际整理引擎，不连接 Telegram、不复用生产会话。
-
-### Emby 评级与消息日期
-
-整理任务可从固定下拉框选择 Emby 自定义评级：未设置、G、PG、PG-13、R、NC-17、TV-Y、TV-Y7、TV-G、TV-PG、TV-14、TV-MA。所选字符串写入与作品同名的 NFO 文件（如 `电影名称.nfo`）中的 `<customrating>`，未设置则不写。评级在入队时固定，后续编辑频道不会改写已入队任务的评级。
-
-有效消息日期写入 `<premiered>YYYY-MM-DD</premiered>` 和 `<year>YYYY</year>`；无日期或日期无效时省略这两个字段。普通下载任务不使用评级。仓库不携带 Emby 插件脚本；已有部署的可编辑脚本和版本历史保留不变，新安装需由管理员显式创建或导入 Emby 规则。
-
-## 升级安装
-
-```sh
-cd telegram_media_downloader
-pip3 install -r requirements.txt
-```
-
-## 配置
-
-所有配置都通过 config.yaml 文件传递​​给 `Telegram Media Downloader`。
-
-**获取您的 API 密钥：**
-第一步需要您获得有效的 Telegram API 密钥（API id/hash pair）：
-
-1. 访问 [https://my.telegram.org/apps](https://my.telegram.org/apps) 并使用您的 Telegram 帐户登录。
-2. 填写表格以注册新的 Telegram 应用程序。
-3. 完成！ API 密钥由两部分组成：**api_id** 和**api_hash**。
-
-**获取聊天ID：**
-> 如果你需要下载收藏夹的内容请填`me`
-
-**1。使用网络电报：**
-
-1. 打开 <https://web.telegram.org/?legacy=1#/im>
-2. 现在转到聊天/频道，您将看到 URL 类似
-
-- `https://web.telegram.org/?legacy=1#/im?p=u853521067_2449618633394` 这里 `853521067` 是聊天 ID。
-- `https://web.telegram.org/?legacy=1#/im?p=@somename` 这里的 `somename` 是聊天 ID。
-- `https://web.telegram.org/?legacy=1#/im?p=s1301254321_6925449697188775560` 此处取 `1301254321` 并将 `-100` 添加到 id => `-1001301254321` 的开头。
-- `https://web.telegram.org/?legacy=1#/im?p=c1301254321_6925449697188775560` 此处取 `1301254321` 并将 `-100` 添加到 id => `-1001301254321` 的开头。
-
-**2。使用机器人：**
-1.使用[@username_to_id_bot](https://t.me/username_to_id_bot)获取chat_id
-    - 几乎所有电报用户：将用户名发送给机器人或将他们的消息转发给机器人
-    - 任何聊天：发送聊天用户名或复制并发送其加入聊天链接到机器人
-    - 公共或私人频道：与聊天相同，只需复制并发送给机器人
-    - 任何电报机器人的 ID
-
-### 配置文件
+在 [my.telegram.org/apps](https://my.telegram.org/apps) 获取自己的 API ID / Hash。`api_id` 使用正整数；登录检查要求 `api_hash` 为 32 位十六进制字符串。请替换下方 API Hash 与网页密码占位符，网页密码建议使用至少 12 字符的随机字符串。
 
 ```yaml
-api_hash: your_api_hash
-api_id: your_api_id
-bot_token: your_bot_token
-chat:
-- chat_id: telegram_chat_id
-  last_read_message_id: 0
-  download_filter: message_date >= 2022-12-01 00:00:00 and message_date <= 2023-01-17 00:00:00
-- chat_id: telegram_chat_id_2
-  last_read_message_id: 0
-# 我们将ids_to_retry移到data.yaml
-ids_to_retry: []
-media_types:
-- audio
-- document
-- photo
-- video
-- voice
-- animation #gif
+api_id: 12345678
+api_hash: "replace_with_your_api_hash"
+bot_token: ""                       # 可选，来自 BotFather
+allowed_user_ids: ["me"]             # Bot 使用权限
+chat: []                             # 登录工作台后创建监听 / 下载任务
+
+media_types: [audio, video, photo, document, voice, video_note, animation]
 file_formats:
-  audio:
-  - all
-  document:
-  - pdf
-  - epub
-  video:
-  - mp4
-save_path: D:\telegram_media_downloader
-file_path_prefix:
-- chat_title
-- media_datetime
-upload_drive:
-  enable_upload_file: true
-  remote_dir: drive:/telegram
-  before_upload_file_zip: True
-  after_upload_file_delete: True
-hide_file_name: true
-file_name_prefix:
-- message_id
-- file_name
-file_name_prefix_split: ' - '
-max_download_task: 5
-web_host: 127.0.0.1
-web_port: 5000
-web_login_secret: 123
-allowed_user_ids:
-- 'me'
-date_format: '%Y_%m'
+  audio: [all]
+  document: [all]
+  video: [all]
+
+save_path: /app/downloads
+file_path_prefix: [chat_title, media_datetime]
+file_name_prefix: [message_id, file_name]
+file_name_prefix_split: " - "
+date_format: "%Y_%m"
 enable_download_txt: false
+
+max_download_task: 5
+max_concurrent_transmissions: 10
+web_host: 0.0.0.0
+web_port: 5000
+web_login_secret: "replace_with_a_long_random_password" # 必须替换；也保护旧页面
+language: ZH
+log_level: INFO
 ```
 
-- **api_hash** - 你从电报应用程序获得的 api_hash
-- **api_id** - 您从电报应用程序获得的 api_id
-- **bot_token** - 你的机器人凭证
-- **chat** -  多频道
-  - `chat_id` -  您要下载媒体的聊天/频道的 ID。你从上述步骤中得到的。
-  - `download_filter` - 下载过滤器, 查阅 [如何使用过滤器](https://github.com/tangyoha/telegram_media_downloader/wiki/%E5%A6%82%E4%BD%95%E4%BD%BF%E7%94%A8%E8%BF%87%E6%BB%A4%E5%99%A8)
-  - `last_read_message_id` -如果这是您第一次阅读频道，请将其设置为“0”，或者如果您已经使用此脚本下载媒体，它将有一些数字，这些数字会在脚本成功执行后自动更新。不要改变它。
-- **chat_id** - 您要下载媒体的聊天/频道的 ID。你从上述步骤中得到的。
-- **last_read_message_id** - 如果这是您第一次阅读频道，请将其设置为“0”，或者如果您已经使用此脚本下载媒体，它将有一些数字，这些数字会在脚本成功执行后自动更新。不要改变它。
-- **ids_to_retry** - `保持原样。`下载器脚本使用它来跟踪所有跳过的下载，以便在下次执行脚本时可以下载它。
-- **media_types** - 要下载的媒体类型，您可以更新要下载的媒体类型，它可以是一种或任何可用类型。
-- **file_formats** - 为支持的媒体类型（“音频”、“文档”和“视频”）下载的文件类型。默认格式为“all”，下载所有文件。
-- **save_path** - 你想存储下载文件的根目录
-- **file_path_prefix** - 存储文件子文件夹，列表的顺序不定，可以随机组合
-  - `chat_title`      - 聊天频道或者群组标题, 如果找不到标题则为配置文件中的`chat_id`
-  - `media_datetime`  - 资源的发布时间
-  - `media_type`      - 资源类型，类型查阅 `media_types`
-- **upload_drive** - 您可以将文件上传到云盘
-  - `enable_upload_file` - [必填]启用上传文件，默认为`false`
-  - `remote_dir` - [必填]你上传的地方
-  - `upload_adapter` - [必填]上传文件适配器，可以为`rclone`,`aligo`。如果为`rclone`，则支持rclone所有支持上传的服务器，如果为aligo，则支持上传阿里云盘
-  - `rclone_path`，如果配置`upload_adapter`为`rclone`则为必填，`rclone`的可执行目录，查阅 [如何使用rclone](https://github.com/tangyoha/telegram_media_downloader/wiki/Rclone)
-  - `before_upload_file_zip` - 上传前压缩文件，默认为`false`
-  - `after_upload_file_delete` - 上传成功后删除文件，默认为`false`
-- **file_name_prefix** - 自定义文件名称,使用和 **file_path_prefix** 一样
-  - `message_id` - 消息id
-  - `file_name` - 文件名称（可能为空）
-  - `caption` - 消息的标题（可能为空）
-- **file_name_prefix_split** - 自定义文件名称分割符号，默认为` - `
-- **max_download_task** - 最大并行下载任务数，默认为5。启用 Organizer runtime 时也控制持久下载队列可同时处理的任务数；修改后需重启生效。
-- **max_concurrent_transmissions** - Telegram 文件传输层的并行传输数，不等于队列任务并发数；要增加同时处理的队列任务，请调整 `max_download_task`。
-- **hide_file_name** - 是否隐藏web界面文件名称，默认`false`
-- **web_host** - web界面地址
-- **web_port** - web界面端口
-- **language** - 应用语言，默认为英文(`EN`),可选`ZH`（中文）,`RU`,`UA`
-- **web_login_secret** - 网页登录密码，如果不配置则访问网页不需要登录
-- **log_level** - 默认日志等级，请参阅 `logging._nameToLevel`
-- **forward_limit** - 限制每分钟转发次数，默认为33，默认请不要修改该参数
-- **allowed_user_ids** - 允许哪些人使用机器人，默认登录账号可以使用，带@的名称请加单引号
-- **date_format** - 支持自定义配置file_path_prefix中media_datetime的格式，具体格式查看 [python-datetime](https://docs.python.org/zh-cn/3/library/time.html)
-- **enable_download_txt** 启用下载txt文件，默认`false`
+- `max_download_task`：并行下载任务数，也控制 Organizer 持久队列的作业并发。
+- `max_concurrent_transmissions`：Telegram 文件传输层并发，不等同于队列作业数。
+- `save_path`：下载根目录；规则整理输入缓存位于 `.organizer-cache/<数值频道ID>/`，最终归档目录另由任务的 `output_dir` 指定。
+- `file_path_prefix` / `file_name_prefix`：普通下载的目录和命名；规则整理的最终布局由规则计划决定。
+- 项目设置保存后，需重启的更改可通过工作台“重启程序并应用设置”生效：原地重启 Python，不重启容器，不需要 Docker socket。网页与下载可能短暂中断；修改监听地址或端口后使用新地址访问。
 
-## 执行
+### 任务来源与代理
 
-```sh
-python3 media_downloader.py
-```
-
-所有下载的媒体都将存储在`save_path`根目录下。
-具体位置参考如下：
-
-```yaml
-file_path_prefix:
-  - chat_title
-  - media_datetime
-  - media_type
-```
-
-视频下载完整目录为：`save_path`/`chat_title`/`media_datetime`/`media_type`。
-列表的顺序不定，可以随机组合。
-如果配置为空，则所有文件保存在`save_path`下。
-
-## 代理
-
-该项目目前支持 socks4、socks5、http 代理。要使用它，请将以下内容添加到`config.yaml`文件的底部
+- 收藏夹使用 `me`；公开频道可用 `@username`，也可使用有权限访问的数字 ID / Telegram 消息链接。
+- 私有频道 / 超级群消息链接常为 `https://t.me/c/<内部ID>/<消息ID>`；对应的数值 chat ID 带 `-100` 前缀。但**不能只凭前缀区分频道和超级群组**。
+- 任务的启停、监听、过滤器、媒体类型、作者条件、输出目录与规则路由在“监听任务”中配置；包专属选项由包定义。
 
 ```yaml
 proxy:
   scheme: socks5
-  hostname: 127.0.0.1
-  port: 1234
-  username: 你的用户名（无则删除该行）
-  password: 你的密码（无则删除该行）
+  hostname: 192.168.1.10
+  port: 7890
+  # 需要认证时再填写 username / password
 ```
 
-如果您的代理不需要授权，您可以省略用户名和密码。然后代理将自动启用。
+容器中的 `127.0.0.1` 指向容器自身，不是宿主机。代理需在容器网络中可达。
 
-## 贡献
+### 启动入口与环境变量
 
-### 贡献指南
+- `organizer_entrypoint.py`：默认在线启动；支持 `--config`、`--data`、`--state-dir`、`--sessions-dir`、`--host`、`--port`，以及互斥的 `--check` / `--login` / `--offline`。
+- `TDL_CONFIG`：工作台启动器读取的配置文件；Compose 中为 `/config/config.yaml`。
+- `TDL_ORGANIZER_STATE_DIR`：控制状态目录；Compose 中为 `/config/organizer-state-live`。
+- `TDL_ORGANIZER_RUNTIME=1`：直接运行原下载器时启用共享 Organizer runtime；工作台在线启动器会显式启用它。
+- `TDL_ORGANIZER_POLL_SECONDS`：轮询间隔，默认 30 秒。
+- `TZ`：Compose 示例使用 `Asia/Shanghai`。
+- 宿主机环境变量不会任意透传到容器；新增变量需写入服务 `environment` 或显式传入。
+- 独立离线入口 `organizer_server.py` 使用 `ORGANIZER_CONFIG`、`ORGANIZER_STATE_DIR`、`ORGANIZER_HOST`、`ORGANIZER_PORT`；HTTPS 场景可用 `--cookie-secure` / `ORGANIZER_COOKIE_SECURE` 开启 Secure Cookie。不要混淆两套入口的环境变量。
 
-通读我们的[贡献指南](./CONTRIBUTING.md)，了解我们的提交流程、编码规则等。
+### 持久目录与 NAS 部署
 
-### 想帮忙？
+[compose.organizer.yaml](./compose.organizer.yaml) 的默认对应关系：
 
-想要提交错误、贡献一些代码或改进文档？出色的！阅读我们的 [贡献指南](./CONTRIBUTING.md)。
+- `./config.yaml`、`./data.yaml` → `/config/` 下的配置与原下载进度（示例将仓库目录整体挂载为 `/config`）。
+- `./sessions/` → `/app/sessions/`：用户 / Bot 会话与排他锁。
+- `./organizer-state-live/` → `/config/organizer-state-live/`：任务 SQLite、认证状态、规则 / 插件设置、历史快照与批量动作进度。
+- `./downloads/` → `/app/downloads/`：普通下载与 Organizer 输入缓存。
+- `./organized/` → `/app/tg_downloader/`：可在任务中选择的归档输出根。
+- `./log/`、`./temp/`、`./rclone/`：日志、临时传输与 rclone 配置。
 
-### 行为守则
+媒体库应扫描任务的 `output_dir`，不要把整个下载根或隐藏缓存加入媒体服务器。保留输出目录的 `.organizer/` 索引与作品中的 `.organizer-item.json` 所有权标记；不要与手工文件混放。硬链接后的媒体应视为不可变，其他软件对源文件原地写入也会改变共享 inode 的归档。
 
-帮助我们保持 Telegram Media Downloader 的开放性和包容性。请阅读并遵守我们的[行为准则](./CODE_OF_CONDUCT.md)。
+跨卷会退回复制；多目录发布不是操作系统级跨目录原子事务。远程挂载的可靠性、权限与挂载传播需由部署者配置，**本项目未提供参考项目中的 CD2 专用掉挂载保护**。
 
+<a id="workflow"></a>
+## 使用流程
 
-### 赞助
+1. **创建或导入规则**：在“整理规则与插件设置”创建工作规则，选择所属包，校验并保存；再用真实格式的脱敏文案预览。无需整理时可明确选择普通下载。
+2. **添加监听任务**：设置来源、输出目录、过滤和规则。混合格式频道使用有序首命中，每条规则单独设置作者与包参数。
+3. **按需补采**：先给出消息 ID / 日期范围及数量上限，再提交。不会因新建任务而默认全量下载。
+4. **查看处理队列**：核对真实下载进度、跳过原因与失败；逐任务取消 / 重试，不把“已接受请求”当作完成。
+5. **管理归档**：检索、组合筛选、排序、查看来源；插件全包操作会再次确认真实范围。删除只针对明确选中的受管理作品目录。
 
-<p>
-<img alt="Code style: black" style="width:30%" src="./screenshot/alipay.JPG">
-<img alt="Code style: black" style="width:30%" src="./screenshot/wechat.JPG">
-</p>
+### Telegram Bot 命令
+
+配置 `bot_token` 与 `allowed_user_ids` 后，可使用原下载器的 Bot 功能：
+
+- `/help`：帮助。
+- `/get_info <消息链接>`：查看来源信息。
+- `/download`、`/forward`：下载或转发，直接发送命令查看参数格式。
+- `/listen_forward`：监听转发。
+- `/add_filter`、`/set_language`、`/stop`：过滤、语言与停止 Bot 任务。
+- 直接发送 Telegram 消息链接或转发媒体：触发对应下载。
+
+Bot 命令任务不应与工作台的持久队列、多规则路由视作同一套控制协议；需要固定规则和有界历史策略时使用工作台任务。
+
+<a id="development"></a>
+## 目录结构与开发
+
+```text
+telegram_media_downloader/
+├── organizer_entrypoint.py       # 默认在线启动、终端登录、离线配置检查
+├── organizer_server.py           # 独立离线管理入口
+├── media_downloader.py           # 原下载流程与共享 runtime 接线
+├── organizer/                    # 规则注册、受限执行、受控 IO 与归档事务
+├── organizer_control/            # 配置、SQLite 队列、路由、归档查询与动作
+├── plugins/emby/                 # Emby 包、卡片、参数与专属 API（不含私有规则）
+├── module/
+│   ├── organizer_web.py          # 工作台认证与 HTTP API
+│   ├── templates/organizer.html  # 七页面工作台
+│   └── static/organizer/         # 原生 JS / CSS，无前端构建步骤
+├── docs/                        # 接口、插件与集成合同
+├── tests/                       # 引擎、控制层、集成与前端测试
+├── tools/                       # 隔离 HTTP / 运行时验证工具
+├── Dockerfile.organizer         # 工作台镜像
+└── compose.organizer.yaml       # 在线工作台 Compose 示例
+```
+
+### 离线开发
+
+在已具备兼容 Python 依赖的环境中，准备独立开发配置，再运行：
+
+```bash
+python organizer_server.py --offline \
+  --config ./dev-config.yaml --state-dir ./organizer-state-dev \
+  --host 127.0.0.1 --port 5002
+```
+
+它不导入 Telegram 客户端或读取 session；不连接 Telegram 不等于有可运行的下载器。离线模式仍会写入配置、认证和队列状态，不是只读模式；不要复用在线实例的控制状态目录。显式离线模式不支持“重启程序并应用设置”。原 `requirements.txt` 保留历史版本依赖，开发环境需处理其 Python 兼容性；完整应用优先使用 Docker 依赖环境。
+
+### 运行测试
+
+在仓库根目录、备齐运行依赖及 `pytest` / `mock` 的兼容环境中执行。后端同时包含 unittest 与 pytest 用例，不能只用 `unittest discover` 作为完整回归；下方路径与导入模式用于处理同名测试文件及共享 fixture。测试使用临时 / 注入数据，不应挂载生产配置和会话：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 \
+PYTHONPATH=.:tests/organizer:tests/organizer_control:tests/integration \
+python -m pytest -q --import-mode=importlib -p no:cacheprovider \
+  tests/organizer tests/organizer_control tests/integration
+
+# 前端 DOM 测试：Node.js 20+，在独立目录安装 jsdom
+npm install --prefix .cache/frontend-test-deps --no-save --package-lock=false jsdom@26
+NODE_PATH="$PWD/.cache/frontend-test-deps/node_modules" node --test tests/frontend/organizer.test.cjs
+```
+
+`Dockerfile.organizer-test` 提供基于上游镜像的测试依赖环境，但不复制源码，使用时需挂载隔离的源码副本。没有依赖而跳过用例不等于通过；合成传输测试也不等于真实 Telegram 下载、媒体服务器接入或生产部署验证。
+
+## 文档与安全边界
+
+- [Organizer 引擎 API、文件布局与已知限制](./organizer/README.md)
+- [控制层 API 与认证](./docs/organizer-control-api.md)
+- [HTTP / 领域合同](./docs/organizer-contract.md)
+- [有序多规则路由](./docs/organizer-routing.md)
+- [插件开发指南](./docs/organizer-plugin-development.md)
+- [插件包、规则关联与数据归属](./docs/organizer-plugin-packages.md)
+- [归档查询与插件批量功能](./docs/archive-query-actions.md)
+- [Telegram 集成与历史策略](./docs/telegram-integration-notes.md)
+
+工作台写接口需要登录、JSON 与会话 CSRF；不要向不可信用户开放规则编辑。对外访问建议使用 HTTPS 反向代理与网络访问控制，并单独保护 `/legacy/` 及其接口。不要上传运行配置、会话、初始化令牌、用户规则、队列数据库或媒体。
+
+## 贡献与致谢
+
+问题与建议请提交到 [本仓库 Issues](https://github.com/Dragon-son/telegram_media_downloader/issues)。参与开发前请阅读 [贡献指南](./CONTRIBUTING.md) 与 [行为准则](./CODE_OF_CONDUCT.md)。
+
+本项目使用 [MIT License](./LICENSE)。感谢 [tangyoha/telegram_media_downloader](https://github.com/tangyoha/telegram_media_downloader) 提供基础下载器；本说明的组织方式参考了 [bohe-bike/telegram_media_downloader](https://github.com/bohe-bike/telegram_media_downloader)，功能与命令均以本仓库实现为准。
