@@ -47,7 +47,7 @@
     channels: ['监听任务', 'SOURCES', '为群组与频道设置下载规则，按需整理或补采历史。'],
     downloads: ['下载队列', 'DOWNLOADS', '查看文件传输与处理进度，失败任务可单独重试。'],
     archives: ['归档作品', 'LIBRARY', '已完整发布的本地作品、作者与元数据。'],
-    plugins: ['整理插件', 'RULES', '用可版本化的规则，把消息整理成可管理的作品。'],
+    plugins: ['整理规则与插件设置', 'RULES', '编辑工作规则、管理规则版本，并独立保存插件包设置。'],
     settings: ['项目设置', 'PREFERENCES', '统一管理下载器配置，未修改的值保持不变。'],
     events: ['日志', 'ACTIVITY', '查看服务端实际记录的运行事件与错误。'],
   };
@@ -550,7 +550,7 @@
     document.querySelectorAll('#navigation [data-page]').forEach(node => { if (node.dataset.page === state.page) node.setAttribute('aria-current', 'page'); else node.removeAttribute('aria-current'); });
     $('page-actions').replaceChildren();
     if (['overview', 'channels'].includes(state.page)) $('page-actions').append(button('新增监听任务', 'plus', node => run(node, () => openChannel())));
-    if (state.page === 'plugins') $('page-actions').append(button('新增插件', 'plus', () => newPlugin()));
+    if (state.page === 'plugins') $('page-actions').append(button('新增规则', 'plus', () => newPlugin()));
     closeMenu();
     if (refresh && state.authenticated) $('main').focus({ preventScroll: true });
     if (state.page === 'overview') renderOverview();
@@ -661,7 +661,7 @@
   function fillPluginSelect(selected = '') {
     const select = $('channel-plugin');
     const options = [new Option('不整理 · 普通下载', '')];
-    for (const plugin of collection('plugins') || []) options.push(new Option(`${plugin.name || plugin.id} · v${plugin.version}`, plugin.id));
+    for (const plugin of collection('plugins') || []) options.push(new Option(`${plugin.name || plugin.id} · 规则版本 v${plugin.version}`, plugin.id));
     if (selected && !options.some(option => option.value === selected)) options.push(new Option(`${selected}（当前插件未在列表中）`, selected));
     select.replaceChildren(...options); select.value = selected; syncChannelPlugin();
   }
@@ -1330,12 +1330,12 @@
     const target = $('plugins-list');
     if (!resourceReady('plugins', target)) return;
     const plugins = collection('plugins');
-    if (!plugins.length) { empty(target, '暂无整理插件', '新增规则后，可在监听任务中选择。', 'code'); return; }
+    if (!plugins.length) { empty(target, '暂无整理规则', '新增工作规则后，可在监听任务中选择；此操作不会安装完整插件包。', 'code'); return; }
     target.replaceChildren(...plugins.map(plugin => {
       const node = button('', null, buttonNode => run(buttonNode, () => selectPlugin(plugin.id), 'plugin-error'), 'plugin-choice');
       node.disabled = state.pluginBusy;
       node.setAttribute('aria-pressed', String(!!state.plugin && !state.plugin.isNew && String(state.plugin.record.id) === String(plugin.id)));
-      const copy = el('span', 'plugin-choice-copy'); copy.append(el('strong', '', plugin.name || plugin.id), el('small', 'mono', `${plugin.filename || plugin.id} · v${plugin.version}`)); node.append(icon('code'), copy); return node;
+      const copy = el('span', 'plugin-choice-copy'); copy.append(el('strong', '', plugin.name || plugin.id), el('small', 'mono', `${plugin.filename || plugin.id} · 规则版本 v${plugin.version}`)); node.append(icon('code'), copy); return node;
     }));
   }
   function pluginSnapshot() { return { id: $('plugin-id').value.trim(), name: $('plugin-name').value.trim(), filename: $('plugin-filename').value.trim(), code: $('plugin-code').value }; }
@@ -1343,9 +1343,9 @@
   function updatePluginDirty() {
     const dirty = pluginDirty();
     $('plugin-dirty').hidden = !dirty; $('plugin-nav-dirty').hidden = !dirty;
-    if (state.plugin) setText('plugin-editor-title', state.plugin.isNew ? '创建整理插件' : state.plugin.record.name || '脚本编辑器');
+    if (state.plugin) setText('plugin-editor-title', state.plugin.isNew ? '新增工作规则' : state.plugin.record.name || '工作规则');
   }
-  function confirmPluginLoss(message = '切换插件会丢弃未保存的脚本、名称、文件名或包设置，是否继续？') { return !pluginDirty() || window.confirm(message); }
+  function confirmPluginLoss(message = '切换规则会丢弃未保存的脚本、名称、文件名或插件包设置，是否继续？') { return !pluginDirty() || window.confirm(message); }
   function pluginRecord(body, expectedId) {
     const record = isObject(body.plugin) ? body.plugin : body;
     if (!isObject(record) || typeof record.code !== 'string' || record.id === undefined || record.version === undefined) throw new Error('插件 API 缺少 id / code / version，无法安全更新编辑器。');
@@ -1353,7 +1353,7 @@
     return record;
   }
   function validatePackageSettings(body, expectedId) {
-    if (!isObject(body) || body.plugin_id !== expectedId || !isObject(body.options) || !own(body, 'revision')) throw new Error('插件设置 API 缺少匹配的 plugin_id / options / revision。');
+    if (!isObject(body) || body.plugin_id !== expectedId || !isObject(body.options) || !own(body, 'revision')) throw new Error('插件包设置 API 缺少匹配的 plugin_id / options / revision。');
     assertSafeKeys(body.options);
     return body;
   }
@@ -1366,7 +1366,7 @@
     if (!descriptor || !editor || state.packageErrors.has(descriptor.id)) { target.hidden = true; return; }
     target.hidden = false;
     if (!state.packageSettings) {
-      target.append(el('p', 'form-error', state.packageEditorError || '无法读取包默认参数；为避免覆盖未知版本，包编辑器已停用。'));
+      target.append(el('p', 'form-error', state.packageEditorError || '无法读取包默认参数；为避免覆盖未知修订版本，包编辑器已停用。'));
       return;
     }
     state.packageEditor = editor.renderEditor({
@@ -1386,7 +1386,7 @@
   }
   async function savePackageSettings(options) {
     if (state.packageSettingsBusy) throw new Error('插件包设置正在保存，请稍后重试。');
-    if (!state.plugin || state.plugin.isNew || !state.packageSettings) throw new Error('未能读取当前插件包设置与版本，不能安全保存。');
+    if (!state.plugin || state.plugin.isNew || !state.packageSettings) throw new Error('未能读取当前插件包设置与修订版本，不能安全保存。');
     const id = state.plugin.record.id, epoch = state.sessionEpoch;
     assertSafeKeys(options);
     state.packageSettingsBusy = true;
@@ -1411,11 +1411,11 @@
     $('plugin-filename').required = isNew;
     $('plugin-empty').hidden = true; $('plugin-editor').hidden = false;
     $('plugin-rename').disabled = state.pluginBusy || isNew; $('plugin-rollback').disabled = state.pluginBusy || isNew; $('plugin-preview').disabled = state.pluginBusy || isNew;
-    setText('plugin-save', isNew ? '创建插件' : '保存脚本');
-    setText('plugin-version-label', isNew ? '尚未创建 · ID 将在创建后固定' : `稳定 ID：${record.id} · 当前版本 v${record.version}`);
+    setText('plugin-save', isNew ? '创建规则' : '保存脚本');
+    setText('plugin-version-label', isNew ? '规则尚未创建 · 创建后固定稳定 ID' : `稳定 ID：${record.id} · 当前规则版本 v${record.version}`);
     $('plugin-rollback-version').value = '';
     const versions = record.versions || record.version_history || record.history;
-    setText('plugin-version-history', Array.isArray(versions) ? `已知历史版本：${versions.map(v => typeof v === 'object' ? v.version : v).join('、')}` : '输入已有历史版本号。不存在的版本会由服务端明确返回错误。');
+    setText('plugin-version-history', Array.isArray(versions) ? `已知规则历史版本：${versions.map(v => typeof v === 'object' ? v.version : v).join('、')}` : '输入已有规则历史版本号。不存在的版本会由服务端明确返回错误。');
     if (!preservePackageEditor) renderPackageEditor();
     updatePluginDirty(); renderPlugins();
   }
@@ -1432,13 +1432,13 @@
     const record = pluginRecord(recordResponse, id);
     if (serial !== state.pluginRequest) return;
     if (!state.authenticated) return;
-    if (before && !deepEqual(before, pluginSnapshot()) && !window.confirm('读取插件期间编辑内容发生了变化。仍要切换并放弃这些修改吗？')) return;
+    if (before && !deepEqual(before, pluginSnapshot()) && !window.confirm('读取规则期间编辑内容发生了变化。仍要切换并放弃这些修改吗？')) return;
     state.packageSettings = settingsResult.value; state.packageEditorError = settingsResult.error;
     applyPlugin(record); formError('plugin-error', ''); $('plugin-validation').hidden = true; $('preview-result').hidden = true;
   }
   function newPlugin() {
-    if (state.pluginBusy || state.packageSettingsBusy) { toast('插件正在保存，请稍后再新建。', true); return; }
-    if (!confirmPluginLoss('新建插件会丢弃当前未保存的修改，是否继续？')) return;
+    if (state.pluginBusy || state.packageSettingsBusy) { toast('规则或包设置正在保存，请稍后再新建。', true); return; }
+    if (!confirmPluginLoss('新建规则会丢弃当前未保存的修改，是否继续？')) return;
     state.pluginRequest += 1;
     state.packageSettings = null; state.packageEditorError = '';
     applyPlugin({ id: '', name: '', filename: '', code: '', version: null }, { isNew: true });
@@ -1453,12 +1453,12 @@
   }
   async function savePlugin() {
     if (state.pluginBusy) throw new Error('另一项插件写入尚未完成。');
-    if (!state.plugin) throw new Error('请先选择或新增插件。');
+    if (!state.plugin) throw new Error('请先选择或新增规则。');
     const draft = pluginSnapshot();
     const create = state.plugin.isNew;
     if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(draft.id)) throw new Error('稳定 ID 需以字母或数字开头，限 64 位，可包含点、下划线或连字符。');
-    if (!draft.code.trim()) throw new Error('插件代码不能为空。');
-    if (create && (!draft.name || !draft.filename)) throw new Error('创建插件时，名称和文件名不能为空。');
+    if (!draft.code.trim()) throw new Error('规则脚本不能为空。');
+    if (create && (!draft.name || !draft.filename)) throw new Error('创建规则时，名称和文件名不能为空。');
     if (create && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.py$/.test(draft.filename)) throw new Error('文件名需以字母或数字开头，仅使用字母、数字、点、下划线或连字符，并以 .py 结尾。');
     const expectedVersion = state.plugin.record.version;
     lockPlugin(true);
@@ -1468,12 +1468,12 @@
       if (record.code !== draft.code) throw new Error('保存请求已返回，但读回脚本与本次内容不同。草稿已保留，请检查版本冲突。');
       applyPlugin(record, { preserve: create ? {} : { name: draft.name, filename: draft.filename }, preservePackageEditor: !create });
       await loadResource('plugins', { strict: true });
-      toast(pluginDirty() ? `脚本已保存为 v${record.version}；名称或文件名尚未应用，请使用「应用重命名」。` : `插件已保存 · v${record.version}。`);
+      toast(pluginDirty() ? `脚本已保存为规则版本 v${record.version}；名称或文件名尚未应用时，请使用「应用重命名」；包设置需独立保存。` : `规则脚本已保存 · 规则版本 v${record.version}。`);
     } finally { lockPlugin(false); }
   }
   async function renamePlugin() {
     if (state.pluginBusy) throw new Error('另一项插件写入尚未完成。');
-    if (!state.plugin || state.plugin.isNew) throw new Error('请先创建插件。');
+    if (!state.plugin || state.plugin.isNew) throw new Error('请先创建规则。');
     const draft = pluginSnapshot(); const id = state.plugin.record.id;
     if (!draft.name || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.py$/.test(draft.filename)) throw new Error('请填写名称和安全的 ASCII .py 文件名。');
     lockPlugin(true);
@@ -1483,18 +1483,18 @@
       if (record.name !== draft.name || record.filename !== draft.filename) throw new Error('重命名后的读回值不一致，请刷新确认；当前脚本草稿仍保留。');
       applyPlugin(record, { preserve: { code: draft.code }, preservePackageEditor: true });
       await loadResource('plugins', { strict: true });
-      toast(pluginDirty() ? '已应用重命名，稳定 ID 不变；未保存的脚本仍保留。' : '已应用重命名，稳定 ID 不变。');
+      toast(pluginDirty() ? '已应用重命名，稳定 ID 不变；脚本或包设置的未保存内容仍保留，请分别保存。' : '已应用重命名，稳定 ID 不变。');
     } finally { lockPlugin(false); }
   }
   async function discardPlugin() {
     if (state.pluginBusy) throw new Error('插件正在写入，暂时不能放弃修改。');
-    if (!state.plugin || !confirmPluginLoss('确定放弃未保存的脚本、名称和文件名？')) return;
+    if (!state.plugin || !confirmPluginLoss('确定放弃未保存的脚本、名称、文件名和插件包设置？')) return;
     if (state.plugin.isNew) { state.plugin = null; $('plugin-editor').hidden = true; $('plugin-empty').hidden = false; updatePluginDirty(); renderPlugins(); return; }
     const id = state.plugin.record.id;
     const [pluginBody, settingsResult] = await Promise.all([api(`/plugins/${encodeURIComponent(id)}`), readPackageSettings(id)]);
     const record = pluginRecord(pluginBody, id);
     state.packageSettings = settingsResult.value; state.packageEditorError = settingsResult.error;
-    applyPlugin(record); formError('plugin-error', ''); toast('已重新读取保存的插件版本。');
+    applyPlugin(record); formError('plugin-error', ''); toast('已重新读取保存的规则版本和插件包设置。');
   }
   async function validatePlugin() {
     const code = $('plugin-code').value;
@@ -1504,25 +1504,25 @@
     const target = $('plugin-validation'); target.hidden = false; target.className = `result-box ${body.valid ? 'success' : 'danger'}`;
     target.replaceChildren(el('strong', '', body.valid ? '脚本校验通过' : '脚本校验未通过'));
     if (body.errors.length) target.append(el('pre', '', body.errors.join('\n')));
-    target.append(el('p', 'field-help', '校验不会保存脚本或写入作品。'));
+    target.append(el('p', 'field-help', '校验仅检查当前脚本，不会保存或执行脚本，也不写入作品；输出计划需先保存规则再预览。'));
   }
   async function rollbackPlugin() {
     if (state.pluginBusy) throw new Error('另一项插件写入尚未完成。');
-    if (!state.plugin || state.plugin.isNew) throw new Error('请先选择已保存的插件。');
-    const version = optionalInteger($('plugin-rollback-version').value, '历史版本');
-    if (!version) throw new Error('请输入要回退的历史版本号。');
-    if (!confirmPluginLoss('版本回退将替换未保存的编辑内容，是否继续？')) return;
-    if (!window.confirm(`读取历史版本 v${version} 并生成一个新版本？\n当前排队任务仍按各自固定的插件版本执行。`)) return;
+    if (!state.plugin || state.plugin.isNew) throw new Error('请先选择已保存的规则。');
+    const version = optionalInteger($('plugin-rollback-version').value, '规则历史版本');
+    if (!version) throw new Error('请输入要回退的规则历史版本号。');
+    if (!confirmPluginLoss('规则版本回退将替换未保存的编辑内容，是否继续？')) return;
+    if (!window.confirm(`读取历史规则版本 v${version} 并生成新的规则版本？\n当前排队任务仍按各自固定的规则版本执行，不会自动重跑历史消息。`)) return;
     const id = state.plugin.record.id;
     lockPlugin(true);
     try {
       await api(`/plugins/${encodeURIComponent(id)}/rollback`, { method: 'POST', body: { version } });
       const record = pluginRecord(await api(`/plugins/${encodeURIComponent(id)}`), id);
-      applyPlugin(record); await loadResource('plugins', { strict: true }); $('preview-result').hidden = true; toast(`已回退历史版本 v${version}，当前版本为 v${record.version}。`);
+      applyPlugin(record); await loadResource('plugins', { strict: true }); $('preview-result').hidden = true; toast(`已从历史规则版本 v${version} 生成新的规则版本 v${record.version}。`);
     } finally { lockPlugin(false); }
   }
   async function previewPlugin() {
-    if (!state.plugin || state.plugin.isNew) throw new Error('请先创建插件，再预览实际文案。');
+    if (!state.plugin || state.plugin.isNew) throw new Error('请先创建并保存规则，再预览实际文案。');
     const source = parseObject($('preview-message').value || '{}', '来源字段');
     let media;
     try { media = JSON.parse($('preview-media').value || '[]'); } catch (error) { throw new Error(`媒体清单格式错误：${error.message}`); }
@@ -1544,7 +1544,7 @@
       node.append(el('pre', '', JSON.stringify(item, null, 2))); target.append(node);
     }
     if (!result.items.length) target.append(el('p', 'field-help', '此文案没有可用的输出项。请检查实际媒体与规则要求。'));
-    target.append(el('p', 'field-help', `插件 ${printable(result.plugin_id)} · 版本 ${printable(result.plugin_version)}${own(body, 'code') ? ' · 含未保存脚本' : ''}。仅预览，未写入文件。`));
+    target.append(el('p', 'field-help', `规则 ${printable(result.plugin_id)} · 规则版本 ${printable(result.plugin_version)}${own(body, 'code') ? ' · 含未保存脚本（预览接口不支持，请先保存）' : ''}。仅预览，未写入文件。`));
   }
 
   // Paths mirror existing application configuration; absent values are never

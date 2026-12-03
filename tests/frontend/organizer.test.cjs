@@ -1124,3 +1124,244 @@ domTest('mobile navigation is keyboard-contained and removes offscreen links fro
 
 require('./archive-queues.cjs')({ domTest, assert, fixture, tick, waitFor });
 require('./job-cancel.cjs')({ domTest, assert, fixture, tick, waitFor });
+
+// Copy regressions use the real template, app and package registry via fixture().
+// This second package is synthetic and has no package-specific host implementation.
+function rulesSettingsFixture() {
+  const descriptor = { id: 'notes', name: '笔记包', api_version: 1, schema_version: 1,
+    assets: { scripts: [], styles: [] }, channel_fields: [], default_options: { collection: 'unfiled' } };
+  const f = fixture({ hash: '#plugins', packageDescriptors: [descriptor], registerArchiveProvider(win) {
+    win.OrganizerPackageEditorPlugins.register('notes', {
+      renderEditor({ container, packageInfo, settings, ui, onSave, onChange }) {
+        let baseline = JSON.stringify(settings.options);
+        const input = ui.el('textarea', 'fixture-package-options');
+        input.value = JSON.stringify(settings.options);
+        const label = ui.el('label', 'field-label', '笔记包 options'); label.append(input);
+        const status = ui.el('p', 'field-help'); status.hidden = true;
+        const save = ui.button('保存包设置', null, async node => {
+          node.disabled = true;
+          try {
+            const result = await onSave(ui.parseObject(input.value, '包设置'));
+            baseline = JSON.stringify(result.options); input.value = baseline;
+            status.textContent = `已读回包设置修订 ${result.revision}`; status.hidden = false;
+          } catch (error) {
+            status.textContent = error.message; status.hidden = false;
+          } finally { node.disabled = false; onChange(); }
+        });
+        container.replaceChildren(ui.el('h3', '', `${packageInfo.name} 编辑扩展`), label, status, save);
+        input.addEventListener('input', onChange);
+        return { isDirty: () => input.value !== baseline,
+          setDisabled(disabled) { input.disabled = disabled; save.disabled = disabled; },
+          setError(message) { status.textContent = message; status.hidden = !message; } };
+      },
+    });
+  } });
+  f.server.plugins = [{ id: 'notes', name: '笔记规则', filename: 'notes.py', version: 7,
+    code: 'def parse(message, options):\n    return {"metadata": {}}\n\ndef plan(message, parsed, options):\n    return {"items": []}\n',
+    history: [{ version: 1 }, { version: 7 }] }];
+  f.server.packageSettings.notes = { options: { collection: 'unfiled' }, revision: 'package-rev-1' };
+  f.server.jobs = [{ id: 'fixed-rule-job', kind: 'message', status: 'queued', plugin_id: 'notes', plugin_version: 1,
+    snapshot: { organizer: 'notes', plugin_options: { collection: 'frozen' } } }];
+  return f;
+}
+
+function editPackageOptions(f, options) {
+  const input = f.byId('plugin-package-editor').querySelector('textarea');
+  input.value = JSON.stringify(options);
+  input.dispatchEvent(new f.win.Event('input', { bubbles: true }));
+  return input;
+}
+
+domTest('rules/settings copy unifies navigation, heading, document title and accessible page name', async () => {
+  const f = rulesSettingsFixture();
+  try {
+    await waitFor(() => f.byId('plugin-code').value.includes('def parse'));
+    const name = '整理规则与插件设置';
+    const navigation = f.win.document.querySelector('#navigation [data-page="plugins"]');
+    assert.equal(navigation.querySelectorAll('span')[1].textContent, name);
+    assert.equal(navigation.getAttribute('href'), '#plugins');
+    assert.equal(navigation.getAttribute('aria-current'), 'page');
+    assert.equal(f.byId('page-title').textContent, name);
+    assert.equal(f.byId('breadcrumb-current').textContent, name);
+    assert.equal(f.win.document.title, `${name} · 媒体工作台`);
+    assert.equal(f.byId('page-plugins').getAttribute('aria-label'), name);
+    assert.match(f.byId('page-description').textContent, /工作规则.*规则版本.*插件包设置/);
+    assert.equal(f.byId('page-actions').querySelector('button').textContent, '新增规则');
+    assert.equal(f.byId('plugin-new').getAttribute('aria-label'), '新增规则');
+    assert.equal(f.byId('plugin-new').title, '新增规则');
+    assert.deepEqual([...f.win.document.querySelectorAll('[data-view]')].map(node => node.dataset.view),
+      ['overview', 'channels', 'downloads', 'archives', 'plugins', 'settings', 'events']);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('rules/settings copy distinguishes new work rules from installing complete packages', async () => {
+  const f = fixture({ hash: '#plugins', packageDescriptors: [] });
+  f.server.plugins = [];
+  try {
+    await waitFor(() => f.byId('plugins-list').textContent.includes('暂无'));
+    assert.match(f.byId('plugins-list').textContent, /暂无整理规则/);
+    assert.match(f.byId('page-plugins').querySelector('.notice').textContent, /新增规则.*工作脚本.*不会安装完整插件包/);
+    f.byId('plugin-new').click();
+    assert.equal(f.byId('plugin-editor-title').textContent, '新增工作规则');
+    assert.equal(f.byId('plugin-save').textContent, '创建规则');
+    assert.match(f.byId('plugin-version-label').textContent, /规则尚未创建.*稳定 ID/);
+    assert.equal(f.byId('plugin-package-editor').hidden, true);
+    assert.equal(f.byId('plugin-preview').disabled, true);
+    assert.equal(f.byId('plugin-rename').disabled, true);
+    assert.equal(f.byId('plugin-rollback').disabled, true);
+    assert.equal(f.win.document.activeElement, f.byId('plugin-id'));
+    assert.equal(f.byId('plugin-id').getAttribute('pattern'), '[A-Za-z0-9][A-Za-z0-9_.\\-]{0,63}');
+    assert.equal(f.byId('plugin-id').maxLength, 64);
+    assert.equal(f.byId('plugin-name').maxLength, 120);
+    for (const id of ['plugin-id', 'plugin-name', 'plugin-filename', 'plugin-code']) {
+      assert.equal(f.byId(id).required, true);
+      assert.ok(f.win.document.querySelector(`label[for="${id}"]`));
+    }
+    assert.equal(f.byId('plugin-rollback-version').min, '1');
+    assert.equal(f.byId('plugin-rollback-version').step, '1');
+    assert.equal(f.calls.some(call => call.method !== 'GET'), false);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('rules/settings copy explains parse/plan and keeps script, rename and package writes independent', async () => {
+  const f = rulesSettingsFixture();
+  try {
+    await waitFor(() => f.byId('plugin-package-editor').querySelector('textarea'));
+    assert.match(f.byId('plugin-form').textContent, /parse.*解析消息.*plan.*输出计划/);
+    assert.match(f.byId('plugin-form').textContent, /名称\/文件名.*应用重命名.*保存脚本.*插件包参数.*独立保存/);
+    const fixedJobs = JSON.stringify(f.server.jobs);
+    const draft = `${f.byId('plugin-code').value}\n# public unsaved draft`;
+    f.input('plugin-code', draft); f.input('plugin-name', '更名草稿'); f.input('plugin-filename', 'renamed_notes.py');
+    const packageInput = editPackageOptions(f, { collection: 'separate-draft' });
+    f.submit('plugin-form');
+    await waitFor(() => f.server.plugins[0].version === 8 && !f.byId('plugin-save').disabled);
+    const scriptWrite = f.calls.find(call => call.method === 'PUT' && call.endpoint === '/plugins/notes');
+    assert.deepEqual(scriptWrite.body, { code: draft, expected_version: 7 });
+    assert.equal(f.byId('plugin-name').value, '更名草稿');
+    assert.equal(f.byId('plugin-filename').value, 'renamed_notes.py');
+    assert.equal(f.server.plugins[0].name, '笔记规则');
+    assert.equal(f.byId('plugin-package-editor').querySelector('textarea'), packageInput);
+    assert.deepEqual(JSON.parse(packageInput.value), { collection: 'separate-draft' });
+    assert.deepEqual(f.server.packageSettings.notes.options, { collection: 'unfiled' });
+    assert.equal(f.calls.some(call => call.method === 'PUT' && call.endpoint.includes('/plugin-packages/')), false);
+    assert.match(f.byId('toasts').textContent, /脚本已保存为规则版本 v8.*名称或文件名尚未应用/);
+    f.byId('plugin-rename').click();
+    await waitFor(() => f.server.plugins[0].version === 9 && !f.byId('plugin-rename').disabled);
+    assert.deepEqual(f.calls.find(call => call.endpoint === '/plugins/notes/rename').body,
+      { name: '更名草稿', filename: 'renamed_notes.py' });
+    assert.equal(f.byId('plugin-code').value, draft);
+    assert.equal(f.byId('plugin-package-editor').querySelector('textarea'), packageInput);
+    assert.deepEqual(JSON.parse(packageInput.value), { collection: 'separate-draft' });
+    const beforePackageSave = f.calls.length;
+    f.byId('plugin-package-editor').querySelector('button').click();
+    await waitFor(() => f.server.packageSettings.notes.revision === 'package-rev-2' && f.byId('plugin-dirty').hidden);
+    assert.deepEqual(f.calls.find(call => call.method === 'PUT' && call.endpoint === '/plugin-packages/notes/settings').body,
+      { options: { collection: 'separate-draft' }, revision: 'package-rev-1' });
+    assert.equal(f.calls.slice(beforePackageSave).some(call => call.method !== 'GET' && call.endpoint.startsWith('/plugins/')), false);
+    assert.equal(f.server.plugins[0].version, 9);
+    assert.equal(f.server.plugins[0].code, draft);
+    assert.equal(JSON.stringify(f.server.jobs), fixedJobs);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('rules/settings copy labels v7 as rule history and rollback creates a new rule version without rerunning jobs', async () => {
+  const f = rulesSettingsFixture();
+  try {
+    await waitFor(() => f.byId('plugin-code').value.includes('def parse'));
+    assert.match(f.byId('plugin-version-label').textContent, /当前规则版本 v7/);
+    assert.match(f.byId('plugins-list').querySelector('small').textContent, /规则版本 v7/);
+    assert.match(f.byId('plugin-version-history').textContent, /已知规则历史版本：1、7/);
+    const section = f.byId('plugin-rollback-version').closest('.editor-section');
+    assert.equal(section.querySelector('h3').textContent, '规则版本与回退');
+    assert.match(section.textContent, /规则版本.*不是插件包发行版本/);
+    assert.match(section.textContent, /生成新的规则版本.*已排队任务.*固定.*不会自动重跑历史消息/);
+    assert.equal(f.byId('plugin-rollback').textContent, '回退规则版本');
+    const fixedJobs = JSON.stringify(f.server.jobs);
+    const before = f.calls.length;
+    f.input('plugin-rollback-version', '1'); f.byId('plugin-rollback').click();
+    await waitFor(() => f.server.plugins[0].version === 8 && !f.byId('plugin-rollback').disabled);
+    assert.equal(f.byId('plugin-id').value, 'notes');
+    assert.equal(f.byId('plugin-code').value, 'restored saved code');
+    assert.match(f.confirmMessages.at(-1), /读取历史规则版本 v1.*生成新的规则版本/s);
+    assert.match(f.confirmMessages.at(-1), /排队任务.*固定的规则版本.*不会自动重跑历史消息/);
+    assert.match(f.byId('plugin-version-label').textContent, /当前规则版本 v8/);
+    assert.match(f.byId('toasts').textContent, /历史规则版本 v1.*新的规则版本 v8/);
+    const writes = f.calls.slice(before).filter(call => call.method !== 'GET');
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].endpoint, '/plugins/notes/rollback');
+    assert.deepEqual(writes[0].body, { version: 1 });
+    assert.equal(JSON.stringify(f.server.jobs), fixedJobs);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('rules/settings copy keeps validation on drafts but preview on saved rules and preserves unsupported-code errors', async () => {
+  const f = rulesSettingsFixture();
+  try {
+    await waitFor(() => f.byId('plugin-code').value.includes('def parse'));
+    const section = f.byId('preview-form').closest('.editor-section');
+    assert.match(section.textContent, /预览使用已保存规则.*不下载、不落盘/);
+    assert.match(section.textContent, /未保存脚本.*先校验并保存.*预览接口不支持未保存代码/);
+    assert.doesNotMatch(section.textContent, /后端不支持时|未保存脚本随请求提交/);
+    f.server.overrides.set('POST /plugins/notes/preview', call => Object.hasOwn(call.body, 'code')
+      ? new Response('{"error":"未保存脚本预览不支持，请先保存"}', { status: 400 })
+      : new Response(JSON.stringify({ metadata: { title: '公开预览样例', author: '', plot: '' }, items: [],
+        plugin_id: f.server.plugins[0].id, plugin_version: f.server.plugins[0].version })));
+    f.input('preview-caption', '公开预览样例');
+    f.input('preview-media', '[{"id":"public-video","type":"video"}]');
+    f.submit('preview-form');
+    await waitFor(() => !f.byId('preview-result').hidden);
+    const savedPreview = f.calls.find(call => call.endpoint === '/plugins/notes/preview');
+    assert.deepEqual(savedPreview.body, { caption: '公开预览样例', media: [{ id: 'public-video', type: 'video' }] });
+    assert.match(f.byId('preview-result').textContent, /规则 notes.*规则版本 7.*未写入文件/);
+    const draft = `${f.byId('plugin-code').value}\n# validation draft`;
+    f.input('plugin-code', draft); f.byId('plugin-validate').click();
+    await waitFor(() => !f.byId('plugin-validation').hidden);
+    assert.deepEqual(f.calls.find(call => call.endpoint === '/plugins/validate').body, { code: draft });
+    assert.match(f.byId('plugin-validation').textContent, /不会保存或执行脚本/);
+    assert.equal(f.server.plugins[0].version, 7);
+    f.submit('preview-form');
+    await waitFor(() => !f.byId('preview-error').hidden);
+    assert.match(f.byId('preview-error').textContent, /未保存脚本预览不支持/);
+    assert.equal(f.byId('preview-result').hidden, true);
+    assert.equal(f.byId('plugin-dirty').hidden, false);
+    assert.equal(f.calls.filter(call => call.endpoint === '/plugins/notes/preview').at(-1).body.code, draft);
+    assert.equal(f.calls.some(call => call.method === 'PUT' && call.endpoint === '/plugins/notes'), false);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});
+
+domTest('rules/settings copy retains generic package extensions and independent revision-guarded settings readback', async () => {
+  const f = rulesSettingsFixture();
+  try {
+    await waitFor(() => f.byId('plugin-package-editor').querySelector('textarea'));
+    const editor = f.byId('plugin-package-editor');
+    const section = editor.parentElement;
+    assert.equal(section.querySelector('h3').textContent, '插件包设置');
+    assert.match(section.textContent, /编辑扩展由已加载的插件包提供/);
+    assert.match(section.textContent, /包默认参数.*已保存覆盖值.*独立保存.*不会改写工作脚本或已排队任务/);
+    assert.match(editor.textContent, /笔记包 编辑扩展/);
+    const savedRule = JSON.stringify(f.server.plugins[0]), fixedJobs = JSON.stringify(f.server.jobs);
+    const codeDraft = `${f.byId('plugin-code').value}\n# keep rule draft`;
+    f.input('plugin-code', codeDraft); f.input('plugin-name', '仍未应用的名称');
+    editPackageOptions(f, { collection: 'package-only' });
+    const before = f.calls.length;
+    editor.querySelector('button').click();
+    await waitFor(() => f.server.packageSettings.notes.revision === 'package-rev-2' && !editor.querySelector('button').disabled);
+    assert.deepEqual(JSON.parse(editor.querySelector('textarea').value), { collection: 'package-only' });
+    const writes = f.calls.slice(before).filter(call => call.method !== 'GET');
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].endpoint, '/plugin-packages/notes/settings');
+    assert.deepEqual(writes[0].body, { options: { collection: 'package-only' }, revision: 'package-rev-1' });
+    assert.ok(f.calls.slice(f.calls.indexOf(writes[0]) + 1).some(call => call.method === 'GET' && call.endpoint === '/plugin-packages/notes/settings'));
+    assert.equal(f.byId('plugin-code').value, codeDraft);
+    assert.equal(f.byId('plugin-name').value, '仍未应用的名称');
+    assert.equal(f.byId('plugin-dirty').hidden, false);
+    assert.equal(JSON.stringify(f.server.plugins[0]), savedRule);
+    assert.equal(JSON.stringify(f.server.jobs), fixedJobs);
+    assert.deepEqual(f.errors, []);
+  } finally { f.dom.window.close(); }
+});

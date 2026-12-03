@@ -68,6 +68,16 @@ python organizer_server.py --config /data/config.yaml --state-dir /data/state --
 
 HTTP 前缀、字段和动作见 `docs/organizer-contract.md`。全部写入需先 GET status 获取会话 CSRF（这不是 bootstrap token），再带 `X-CSRF-Token`，且 content-type application/json。session secret 随机持久化；cookie HttpOnly/SameSite=Strict，HTTPS 部署可开启 Secure。状态/设置及日志中的密钥递归脱敏。
 
+## 整理规则与插件设置页面
+
+页面统一显示为「整理规则与插件设置」，仍使用原 `#plugins` 路由和 `/api/organizer/plugins` 等接口，不拆分页面，也不提供完整插件包安装器。
+
+- **工作规则**：当前可编辑的 Python 脚本由 `parse` 解析消息、`plan` 输出整理计划。「新增规则」只创建工作脚本，不等于安装完整插件包。
+- **独立保存**：已有规则的名称/文件名通过「应用重命名」单独保存，脚本通过「保存脚本」保存；两者保留对方的未保存草稿。插件包参数由包设置入口独立保存，不随脚本保存或重命名提交。
+- **规则版本**：库、编辑器、历史与预览中的 `v7` 等编号是规则版本，不是插件包发行版本。编辑脚本、重命名或历史回退会生成新的规则版本；回退不抹除历史，稳定 ID 不变。已排队任务仍使用各自固定的规则版本和参数快照，编辑或回退不会自动重跑历史消息。
+- **插件包设置与编辑扩展**：已加载的插件包可提供自己的编辑扩展；包默认参数或已保存覆盖值仍通过 `/api/organizer/plugin-packages/<id>/settings` 独立保存，并以 `revision` 防止覆盖未知修订。此保存不改写工作脚本或已排队任务，宿主不内置单包参数或编辑逻辑。
+- **校验与预览**：保留两项功能。校验检查当前脚本，不保存或执行脚本，也不写入作品；文案预览使用已保存规则，仅运行解析与计划，不下载、不落盘。预览接口不支持未保存 `code`，需先校验并保存规则；现有请求形状与明确拒绝未保存代码的后端行为不变。
+
 ## HTTP 实现与安全边界
 
 - `GET /status` 未登录返回 `authenticated/setup_required/csrf_token/process_instance_id/restarting`，不泄露 runtime、计数、配置、bootstrap token；登录后增加真实 runtime/stats/download_state。`process_instance_id` 是每次创建管理应用时生成的非凭据随机标识，仅供区分重启前后的程序。
