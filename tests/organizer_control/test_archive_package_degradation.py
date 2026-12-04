@@ -23,9 +23,13 @@ def plan(message, parsed, options):
     return {"items": [
         {"key": "first", "directory": "Synthetic/first",
          "metadata": {"retained": "payload", "nested": {"keep": [1, "two"]}},
-         "files": [{"path": "note.txt", "text": "first", "role": "document"}]},
+         "files": [{"path": "note.txt", "text": "first", "role": "document"},
+                   {"path": "work.nfo", "text": "<movie><rating>1.0</rating></movie>",
+                    "role": "nfo"}]},
         {"key": "sibling", "directory": "Synthetic/sibling",
-         "files": [{"path": "note.txt", "text": "sibling", "role": "document"}]}
+         "files": [{"path": "note.txt", "text": "sibling", "role": "document"},
+                   {"path": "work.nfo", "text": "<movie><rating>1.0</rating></movie>",
+                    "role": "nfo"}]}
     ]}
 '''
 WITNESS_RULE = '''
@@ -177,15 +181,31 @@ def _child(base, mode, route):
                          json={}, headers={'X-CSRF-Token': csrf})
     legacy_action = client.post('/api/organizer/archives/{}/0/reactions'.format(chosen['job_id']),
                                 json={}, headers={'X-CSRF-Token': csrf})
+    nfo_readback = {
+        'selected': (Path(chosen['directory']) / 'work.nfo').read_text(),
+        'sibling': (Path(chosen['sibling']) / 'work.nfo').read_text(),
+        'selected_note': (Path(chosen['directory']) / 'note.txt').read_text(),
+        'sibling_note': (Path(chosen['sibling']) / 'note.txt').read_text(),
+    }
     endpoint = ('/api/organizer/archive-items/' + chosen['archive_id'] if route == 'stable'
                 else '/api/organizer/archives/{}/0'.format(chosen['job_id']))
+    refreshed = client.get('/api/organizer/archives')
+    assert refreshed.status_code == 200
+    refreshed_entry = next(value for value in refreshed.get_json()['archives']
+                           if value['archive_id'] == chosen['archive_id'])
+    current_revision = refreshed_entry['deletion_revision']
+    stale_delete_status = None
+    if mode not in UNSUPPORTED:
+        stale_delete_status = client.delete(endpoint, json={
+            'delete_files': True, 'expected_revision': chosen['revision'],
+        }, headers={'X-CSRF-Token': csrf}).status_code
     deletion = client.delete(endpoint, json={
-        'delete_files': True, 'expected_revision': chosen['revision'],
+        'delete_files': True, 'expected_revision': current_revision,
     }, headers={'X-CSRF-Token': csrf})
     after = client.get('/api/organizer/archives')
     after_json = after.get_json()
     retry = client.delete(endpoint, json={
-        'delete_files': True, 'expected_revision': chosen['revision'],
+        'delete_files': True, 'expected_revision': current_revision,
     }, headers={'X-CSRF-Token': csrf})
     stored = service.jobs.get(chosen['job_id'])['result']['items'][0]
     observation = {
@@ -195,7 +215,9 @@ def _child(base, mode, route):
         'list_status': before.status_code, 'list_total': before_json.get('total'),
         'entry': entry, 'saved': chosen, 'witness': witness,
         'action_status': action.status_code, 'legacy_action_status': legacy_action.status_code,
-        'refresh_calls': calls, 'delete_status': deletion.status_code, 'delete_body': deletion.get_json(),
+        'refresh_calls': calls, 'nfo_readback': nfo_readback,
+        'current_revision': current_revision, 'stale_delete_status': stale_delete_status,
+        'delete_status': deletion.status_code, 'delete_body': deletion.get_json(),
         'folder_exists_after': Path(chosen['directory']).exists(),
         'sibling_exists_after': Path(chosen['sibling']).is_dir(),
         'readback_status': after.status_code, 'readback_total': after_json.get('total'),
@@ -238,6 +260,18 @@ def test_fresh_package_degradation_preserves_listing_and_folder_delete(tmp_path,
         assert entry['plugin_actions_supported'] is True
         assert value['action_status'] == value['legacy_action_status'] == 200
         assert len(value['refresh_calls']) == 2
+    if mode in UNSUPPORTED:
+        assert value['current_revision'] == saved['revision']
+        assert value['stale_delete_status'] is None
+    else:
+        assert value['current_revision'] != saved['revision']
+        assert value['stale_delete_status'] == 409
+    expected_rating = '1.0' if mode in UNSUPPORTED else '0.2'
+    assert value['nfo_readback'] == {
+        'selected': '<movie><rating>' + expected_rating + '</rating></movie>',
+        'sibling': '<movie><rating>1.0</rating></movie>',
+        'selected_note': 'first', 'sibling_note': 'sibling',
+    }
     assert value['delete_status'] == 200, value
     assert value['delete_body']['deleted'] is True
     assert value['folder_exists_after'] is False
