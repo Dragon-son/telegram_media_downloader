@@ -48,7 +48,7 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
   });
 
   domTest('archive card shows concrete reaction counts with a right-aligned refresh control', async () => {
-    const f = fixture({ hash: '#archives' }); let release;
+    const f = fixture({ hash: '#archives' }); let release, releaseReadback, holdActionReadback = true;
     try {
       f.server.archives = [archive(0, {
         source_chat_title: '归档来源群组', source_chat_id: -10077, source_message_id: 42,
@@ -60,14 +60,16 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       let row = f.byId('archives-list').querySelector('.archive-reaction-row');
       assert.match(row.textContent, /👍 4/);
       assert.doesNotMatch(row.textContent, /反应数量|读取于|尚未记录|暂无反应/);
-      assert.equal(row.lastElementChild.getAttribute('aria-label'), '刷新反应数量');
+      assert.equal(row.lastElementChild.getAttribute('aria-label'), '刷新反应并更新 NFO 评分');
+      assert.equal(row.lastElementChild.title, '刷新反应并更新 NFO 评分');
       assert.equal(row.previousElementSibling.textContent, '作品详情 →');
       const emptyCard = [...f.byId('archives-list').querySelectorAll('.archive-card')]
         .find(card => card.querySelector('h3')?.textContent === '作品 1');
       const emptyRow = emptyCard.querySelector('.archive-reaction-row');
       assert.equal(emptyRow.querySelector('.archive-reaction-values').textContent, '反应未获取');
       assert.doesNotMatch(emptyRow.textContent, /暂无|尚未记录|反应数量/);
-      assert.equal(emptyRow.lastElementChild.getAttribute('aria-label'), '刷新反应数量');
+      assert.equal(emptyRow.lastElementChild.getAttribute('aria-label'), '刷新反应并更新 NFO 评分');
+      assert.equal(emptyRow.lastElementChild.title, '刷新反应并更新 NFO 评分');
       const beforeGets = f.calls.filter(call => call.endpoint === '/archives' && call.method === 'GET').length;
       f.server.overrides.set(`POST ${actionEndpoint(0, 'refresh_reactions')}`, async () => {
         await new Promise(resolve => { release = resolve; });
@@ -75,22 +77,33 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
         Object.assign(updated, {
           source_chat_title: '归档来源群组', source_chat_id: -10077, source_message_id: 42,
           source_message_url: 'https://t.me/source_group/42',
-          reaction_counts: [{ emoji: '❤️', count: 9 }],
+          reaction_counts: [{ emoji: '❤️', count: 9 }], deletion_revision: 'b'.repeat(64),
           reaction_counts_checked_at: '2026-12-02T05:01:00+00:00' });
         return response({ archive: { ...updated }, archive_entry: { ...updated } });
+      });
+      f.server.overrides.set('GET /archives', async call => {
+        if (call.query.limit === '1000' && holdActionReadback) {
+          holdActionReadback = false;
+          await new Promise(resolve => { releaseReadback = resolve; });
+        }
+        const offset = Number(call.query.offset || 0), limit = Number(call.query.limit || 24);
+        return response({ archives: f.server.archives.slice(offset, offset + limit), total: f.server.archives.length });
       });
       const refresh = row.lastElementChild; refresh.click();
       await waitFor(() => !!release);
       assert.equal(refresh.disabled, true); assert.equal(refresh.getAttribute('aria-busy'), 'true');
       await f.poll();
       assert.equal(f.calls.filter(call => call.endpoint === '/archives' && call.method === 'GET').length, beforeGets);
-      release(); await waitFor(() => f.byId('archives-list').querySelector('.archive-reaction-row')?.textContent.includes('❤️ 9'));
+      release(); await waitFor(() => !!releaseReadback);
+      assert.equal(f.byId('toasts').querySelector('[role="status"]'), null, 'success waits for the full archive readback');
+      releaseReadback();
+      await waitFor(() => f.byId('archives-list').querySelector('.archive-reaction-row')?.textContent.includes('❤️ 9'));
       await waitFor(() => f.calls.some(call => call.endpoint === '/archives' && call.method === 'GET' && call.query.limit === '1000'));
       const request = f.calls.find(call => call.endpoint === actionEndpoint(0, 'refresh_reactions'));
       assert.equal(request.method, 'POST'); assert.deepEqual(request.body, {});
       assert.equal(request.options.headers['X-CSRF-Token'], 'fixture-csrf');
       assert.equal(request.options.credentials, 'same-origin');
-      assert.match(f.byId('toasts').textContent, /读回确认/);
+      assert.match(f.byId('toasts').textContent, /动作结果已读回确认/);
 
       [...f.byId('archives-list').querySelectorAll('button')].find(node => node.textContent.includes('作品详情')).click();
       const details = f.byId('detail-body');
@@ -105,7 +118,12 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       assert.equal(link.target, '_blank'); assert.match(link.rel, /noopener/); assert.match(link.rel, /noreferrer/);
       assert.equal(details.querySelector('.archive-reaction-row'), null);
       assert.deepEqual(f.errors, []);
-    } finally { release?.(); f.dom.window.close(); }
+
+      deleteButtons(f)[0].click();
+      await waitFor(() => deletes(f).length === 1);
+      assert.equal(deletes(f)[0].body.expected_revision, 'b'.repeat(64), 'the refresh readback replaces the visible archive revision');
+      await waitFor(() => f.byId('toasts').textContent.includes('已删除'));
+    } finally { release?.(); releaseReadback?.(); f.dom.window.close(); }
   });
 
   domTest('failed reaction refresh preserves the previous snapshot and never reports zero', async () => {
@@ -117,7 +135,7 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       const beforeGets = f.calls.filter(call => call.endpoint === '/archives' && call.method === 'GET').length;
       f.server.overrides.set(`POST ${actionEndpoint(0, 'refresh_reactions')}`, async () =>
         new Response('{"error":"读取失败"}', { status: 503, headers: { 'Content-Type': 'application/json' } }));
-      f.byId('archives-list').querySelector('[aria-label="刷新反应数量"]').click();
+      f.byId('archives-list').querySelector('[aria-label="刷新反应并更新 NFO 评分"]').click();
       await waitFor(() => !!f.byId('toasts').querySelector('[role="alert"]'));
       const row = f.byId('archives-list').querySelector('.archive-reaction-row');
       assert.match(row.textContent, /👍 5/);
@@ -128,6 +146,25 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       [...f.byId('archives-list').querySelectorAll('button')].find(node => node.textContent.includes('作品详情')).click();
       assert.equal(f.byId('detail-body').querySelector('a'), null);
       assert.match(f.byId('detail-body').textContent, /暂无可用的消息链接/);
+      assert.deepEqual(f.errors, []);
+    } finally { f.dom.window.close(); }
+  });
+
+  domTest('archive action readback mismatch never reports a confirmed result', async () => {
+    const f = fixture({ hash: '#archives' });
+    try {
+      f.server.archives = [archive(0, { reaction_counts: [{ emoji: '👍', count: 5 }] })];
+      await waitFor(() => f.byId('archives-list').querySelector('.archive-reaction-row'));
+      f.server.overrides.set(`POST ${actionEndpoint(0, 'refresh_reactions')}`, async () => {
+        const stale = f.server.archives[0];
+        return response({ archive: { ...stale, reaction_counts: [{ emoji: '👍', count: 6 }] } });
+      });
+      f.byId('archives-list').querySelector('[aria-label="刷新反应并更新 NFO 评分"]').click();
+      await waitFor(() => !!f.byId('toasts').querySelector('[role="alert"]'));
+      assert.match(f.byId('toasts').textContent, /归档列表读回不一致.*未确认/);
+      assert.equal(f.byId('toasts').querySelector('[role="status"]'), null);
+      assert.match(f.byId('archives-list').textContent, /👍 5/);
+      assert.ok(f.calls.some(call => call.endpoint === '/archives' && call.query.limit === '1000'));
       assert.deepEqual(f.errors, []);
     } finally { f.dom.window.close(); }
   });

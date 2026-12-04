@@ -2,6 +2,7 @@
 import copy
 import json
 import shutil
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -24,9 +25,15 @@ def plan(message, parsed, options):
     return {"items": [
         {"key": "work-1", "title": parsed["metadata"]["title"], "author": "Emby author",
          "plot": "plot", "directory": "Emby/first", "metadata": {"rating": "PG", "label": "card-v1"},
-         "files": [{"path": "metadata.txt", "text": "first", "role": "text"}]},
+         "files": [
+             {"path": "metadata.txt", "text": "first", "role": "text"},
+             {"path": "movie.nfo", "text": '<movie><title>First work</title><rating>4.5</rating><customrating>PG</customrating><plot>First plot</plot></movie>', "role": "nfo"},
+         ]},
         {"key": "work-2", "title": "Sibling", "author": "Emby author", "plot": "plot",
-         "directory": "Emby/sibling", "files": [{"path": "metadata.txt", "text": "second", "role": "text"}]},
+         "directory": "Emby/sibling", "files": [
+             {"path": "metadata.txt", "text": "second", "role": "text"},
+             {"path": "movie.nfo", "text": '<movie><title>Sibling work</title><rating>4.5</rating><customrating>PG</customrating><plot>Sibling plot</plot></movie>', "role": "nfo"},
+         ]},
     ]}
 '''
 
@@ -126,7 +133,15 @@ def test_second_non_emby_plugin_without_poster_is_visible_and_owned(world):
 def test_empy_archive_identity_survives_title_card_and_reaction_changes(world):
     job = completed_job(world, 'emby')
     service = world['service']
-    first = next(item for item in service.archives()['archives'] if item['index'] == 0)
+    entries = [item for item in service.archives()['archives'] if item['job_id'] == job['id']]
+    first = next(item for item in entries if item['index'] == 0)
+    sibling = next(item for item in entries if item['index'] == 1)
+    first_nfo = Path(next(file['path'] for file in job['result']['items'][0]['files']
+                          if file.get('role') == 'nfo'))
+    sibling_nfo = Path(next(file['path'] for file in job['result']['items'][1]['files']
+                            if file.get('role') == 'nfo'))
+    first_nfo_before = first_nfo.read_bytes()
+    sibling_nfo_before = sibling_nfo.read_bytes()
     package = world['catalog'].get('emby')
     original_projector = package.hooks.project_archive
 
@@ -150,8 +165,27 @@ def test_empy_archive_identity_survives_title_card_and_reaction_changes(world):
     refreshed = service.archive_action(first['archive_id'], 'refresh_reactions', {})
     assert refreshed['archive']['archive_id'] == first['archive_id']
     assert refreshed['archive']['reaction_counts'] == [{'emoji': '👍', 'count': 3}]
-    assert refreshed['archive']['deletion_revision'] == first['deletion_revision']
+    latest_entries = service.archives()['archives']
+    latest = next(item for item in latest_entries if item['archive_id'] == first['archive_id'])
+    assert latest['deletion_revision'] != first['deletion_revision']
+    assert refreshed['archive']['deletion_revision'] == latest['deletion_revision']
+    first_nfo_after = first_nfo.read_bytes()
+    first_nfo_xml = ET.fromstring(first_nfo_after)
+    assert first_nfo_after != first_nfo_before
+    assert first_nfo_xml.findtext('rating') == '0.3'
+    assert first_nfo_xml.findtext('customrating') == 'PG'
+    assert first_nfo_xml.findtext('title') == 'First work'
+    assert sibling_nfo.read_bytes() == sibling_nfo_before
     assert world['jobs'].get(job['id'])['result']['source']['reaction_counts'][0]['count'] == 3
+    with pytest.raises(ConflictError):
+        service.delete_archive_item(first['archive_id'], {
+            'delete_files': True, 'expected_revision': first['deletion_revision']})
+    assert Path(first['directory']).is_dir()
+    deleted = service.delete_archive_item(latest['archive_id'], {
+        'delete_files': True, 'expected_revision': latest['deletion_revision']})
+    assert deleted['deleted'] is True
+    assert not Path(first['directory']).exists()
+    assert Path(sibling['directory']).is_dir()
 
 
 def test_legacy_archive_schema_migrates_without_mutating_input_and_future_fails_closed():

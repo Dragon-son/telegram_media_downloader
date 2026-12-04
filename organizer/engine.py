@@ -9,6 +9,7 @@ from urllib.parse import urlsplit, urlunsplit
 from typing import Any
 
 from . import _deletion
+from . import _sidecars
 from ._filesystem import SecureFS, SourceFile, absolute_path, validate_relative
 from ._policy import safe_component, supports_match
 from ._runner import run_rule
@@ -344,6 +345,44 @@ class OrganizerEngine:
                 return _deletion.inspect(fs, index, source_key, reference, item)
             return _deletion.delete(fs, index, source_key, reference, item, revision)
 
+    def update_archive_text(self, output_dir, reference, item_index, *, role, transform,
+                            allow_modified=False):
+        """Safely update generated text files for one committed archive item.
+
+        ``transform`` receives each verified UTF-8 sidecar as bytes and must
+        return bytes. All files for the selected role are transformed and
+        validated before any public replacement. A durable journal makes
+        sidecar/index changes recoverable through normal archive read paths.
+        Trusted callers may opt into ``allow_modified=True`` to edit bounded,
+        no-follow generated text enriched by an external scanner. Ownership and
+        file/parent identity remain mandatory; rollback uses actual old bytes,
+        not the potentially stale size/digest in the committed index.
+        """
+        try:
+            with SecureFS(output_dir, create=False) as fs, fs.lock(".organizer/archive.lock"):
+                index = fs.read_json(INDEX)
+                if (not isinstance(index, dict) or type(index.get("schema")) is not int or
+                        index.get("schema") != 1 or not isinstance(index.get("archives"), dict)):
+                    raise OrganizerError("Invalid or missing committed archive index")
+                fs.mkdir(".organizer/transactions")
+                fs.mkdir(".organizer/staging")
+                self._recover(fs, index)
+                index = fs.read_json(INDEX)
+                if (not isinstance(index, dict) or type(index.get("schema")) is not int or
+                        index.get("schema") != 1 or not isinstance(index.get("archives"), dict)):
+                    raise OrganizerError("Invalid or missing committed archive index")
+                return _sidecars.update(
+                    fs, index, reference, item_index, role, transform,
+                    assert_owned=self._assert_owned,
+                    source_key_for=_source_key,
+                    recover_callback=self._recover,
+                    allow_modified=allow_modified,
+                )
+        except OSError as error:
+            raise OrganizerError("Archive text update I/O failed; retry after recovery") from error
+        except (TypeError, UnicodeError) as error:
+            raise OrganizerError("Invalid archive text update input") from error
+
     def archive_deletion_status(self, output_dir, reference, item_index):
         try:
             return self._archive_item_operation(output_dir, reference, item_index)
@@ -502,6 +541,8 @@ class OrganizerEngine:
 
     def _recover(self, fs, index):
         _deletion.recover(fs, index)
+        _sidecars.recover(fs, index, assert_owned=self._assert_owned,
+                          source_key_for=_source_key)
         for name in fs.list_names(".organizer/transactions"):
             if not re.fullmatch(r"[0-9a-f]{32}\.json", name):
                 raise OrganizerError("Unexpected archive transaction file")

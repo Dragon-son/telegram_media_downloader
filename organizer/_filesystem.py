@@ -162,6 +162,200 @@ class SecureFS:
         finally:
             os.close(source)
 
+    @staticmethod
+    def _file_signature(info):
+        return (info.st_dev, info.st_ino, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns)
+
+    def _assert_root_binding(self):
+        """Reject a root pathname replaced after this SecureFS was opened."""
+        current = open_absolute_dir(self.root)
+        try:
+            original_info = os.fstat(self.fd)
+            current_info = os.fstat(current)
+            if (original_info.st_dev, original_info.st_ino) != (current_info.st_dev, current_info.st_ino):
+                raise OrganizerError("Managed filesystem root was replaced")
+        finally:
+            os.close(current)
+
+    def _open_dir_with_signature(self, relative=""):
+        """Open a no-follow directory chain and record every directory inode."""
+        if relative:
+            validate_relative(relative, internal=True)
+        self._assert_root_binding()
+        fd = os.dup(self.fd)
+        try:
+            info = os.fstat(fd)
+            signature = [(info.st_dev, info.st_ino)]
+            for component in relative.split("/") if relative else []:
+                before = os.stat(component, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISDIR(before.st_mode):
+                    raise OrganizerError("Managed parent is not a directory")
+                child = None
+                try:
+                    child = os.open(component, DIR_FLAGS, dir_fd=fd)
+                    opened = os.fstat(child)
+                    after = os.stat(component, dir_fd=fd, follow_symlinks=False)
+                    identity = (before.st_dev, before.st_ino)
+                    if (not stat.S_ISDIR(opened.st_mode) or
+                            identity != (opened.st_dev, opened.st_ino) or
+                            identity != (after.st_dev, after.st_ino)):
+                        raise OrganizerError("Managed parent changed while opening")
+                except BaseException:
+                    if child is not None:
+                        os.close(child)
+                    raise
+                os.close(fd)
+                fd = child
+                signature.append(identity)
+            self._assert_root_binding()
+            return fd, tuple(signature)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _current_parent_signature(self, relative):
+        parent = relative.rpartition("/")[0]
+        fd, signature = self._open_dir_with_signature(parent)
+        os.close(fd)
+        return signature
+
+    def directory_signature(self, relative=""):
+        """Return a no-follow inode chain for a currently bound directory."""
+        fd, signature = self._open_dir_with_signature(relative)
+        os.close(fd)
+        return signature
+
+    def read_bytes_checked(self, relative, limit):
+        """Read one regular file while binding its no-follow parent chain.
+
+        The returned parent/file signatures can be supplied to
+        ``replace_bytes_checked`` to reject a pathname or inode swapped between
+        validation and atomic replacement.
+        """
+        validate_relative(relative, internal=True)
+        if type(limit) is not int or limit < 0:
+            raise OrganizerError("Invalid managed file read limit")
+        parent, _, name = relative.rpartition("/")
+        parent_fd, parent_signature = self._open_dir_with_signature(parent)
+        source = None
+        try:
+            before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+                raise OrganizerError("Invalid or oversized managed file")
+            source = os.open(name, FILE_FLAGS, dir_fd=parent_fd)
+            opened = os.fstat(source)
+            if (not stat.S_ISREG(opened.st_mode) or
+                    self._file_signature(opened) != self._file_signature(before)):
+                raise OrganizerError("Managed file changed while opening")
+            chunks = []
+            length = 0
+            while True:
+                chunk = os.read(source, min(65536, limit + 1 - length))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                length += len(chunk)
+                if length > limit:
+                    raise OrganizerError("Managed file exceeded read limit")
+            after = os.fstat(source)
+            named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if (self._file_signature(before) != self._file_signature(after) or
+                    self._file_signature(before) != self._file_signature(named)):
+                raise OrganizerError("Managed file changed during read")
+            if self._current_parent_signature(relative) != parent_signature:
+                raise OrganizerError("Managed parent changed during read")
+            return b"".join(chunks), parent_signature, self._file_signature(before)
+        finally:
+            if source is not None:
+                os.close(source)
+            os.close(parent_fd)
+
+    def replace_bytes_checked(self, relative, data, *, expected_parent_signature,
+                              expected_file_signature, temporary_directory):
+        """Replace a checked target using only journal-managed private staging.
+
+        Never create unpublished bytes alongside public sidecars: a hard exit
+        bypasses finally. The caller owns this transaction's staging tree and
+        keeps it until index-directed rollback/roll-forward has completed.
+        """
+        validate_relative(relative, internal=True)
+        if type(data) is not bytes:
+            raise OrganizerError("Managed replacement data must be bytes")
+        if (not isinstance(temporary_directory, str) or not re.fullmatch(
+                r"\.organizer/staging/[0-9a-f]{32}/writes", temporary_directory)):
+            raise OrganizerError("Managed replacement requires transaction staging")
+        parent, _, name = relative.rpartition("/")
+        parent_fd, parent_signature = self._open_dir_with_signature(parent)
+        temporary = ".write-" + uuid.uuid4().hex
+        temporary_fd = None
+        temporary_created = False
+        target_fd = None
+        try:
+            if parent_signature != expected_parent_signature:
+                raise OrganizerError("Managed parent was replaced before update")
+            before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if (not stat.S_ISREG(before.st_mode) or
+                    self._file_signature(before) != expected_file_signature):
+                raise OrganizerError("Managed file was replaced before update")
+            check_fd = os.open(name, FILE_FLAGS, dir_fd=parent_fd)
+            try:
+                opened = os.fstat(check_fd)
+                if (not stat.S_ISREG(opened.st_mode) or
+                        self._file_signature(opened) != expected_file_signature):
+                    raise OrganizerError("Managed file was replaced before update")
+            finally:
+                os.close(check_fd)
+
+            temporary_fd, temporary_signature = self._open_dir_with_signature(temporary_directory)
+            if os.fstat(temporary_fd).st_dev != os.fstat(parent_fd).st_dev:
+                raise OrganizerError("Managed replacement staging is on a different filesystem")
+            target_fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                                os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=temporary_fd)
+            temporary_created = True
+            os.fchmod(target_fd, 0o600)
+            view = memoryview(data)
+            while view:
+                written = os.write(target_fd, view)
+                if written <= 0:
+                    raise OSError("Managed file replacement made no write progress")
+                view = view[written:]
+            os.fsync(target_fd)
+            staged_signature = self._file_signature(os.fstat(target_fd))
+            os.close(target_fd)
+            target_fd = None
+
+            current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            staged = os.stat(temporary, dir_fd=temporary_fd, follow_symlinks=False)
+            if (not stat.S_ISREG(staged.st_mode) or
+                    self._file_signature(staged) != staged_signature or
+                    staged.st_uid != os.geteuid() or staged.st_nlink != 1 or
+                    stat.S_IMODE(staged.st_mode) != 0o600 or
+                    self.directory_signature(temporary_directory) != temporary_signature):
+                raise OrganizerError("Managed replacement staging changed before atomic replacement")
+            if (not stat.S_ISREG(current.st_mode) or
+                    self._file_signature(current) != expected_file_signature or
+                    self._current_parent_signature(relative) != expected_parent_signature):
+                raise OrganizerError("Managed path changed before atomic replacement")
+            os.replace(temporary, name, src_dir_fd=temporary_fd, dst_dir_fd=parent_fd)
+            os.fsync(temporary_fd)
+            os.fsync(parent_fd)
+            if self._current_parent_signature(relative) != expected_parent_signature:
+                raise OrganizerError("Managed parent changed during atomic replacement")
+        finally:
+            if target_fd is not None:
+                os.close(target_fd)
+            if temporary_fd is not None:
+                try:
+                    if temporary_created:
+                        try:
+                            os.unlink(temporary, dir_fd=temporary_fd)
+                        except FileNotFoundError:
+                            pass
+                finally:
+                    os.close(temporary_fd)
+            os.close(parent_fd)
+
     def read_json(self, relative, default=None):
         try:
             return json.loads(self.read_bytes(relative))
@@ -175,9 +369,15 @@ class SecureFS:
             temporary = ".write-" + uuid.uuid4().hex
             target = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
             try:
+                # NAS default ACLs can ignore the requested creation mode.
+                # Recovery deliberately accepts only private mode-0600 writes.
+                os.fchmod(target, 0o600)
                 view = memoryview(data)
                 while view:
-                    view = view[os.write(target, view):]
+                    written = os.write(target, view)
+                    if written <= 0:
+                        raise OSError("Managed file write made no write progress")
+                    view = view[written:]
                 os.fsync(target)
                 os.close(target)
                 target = None

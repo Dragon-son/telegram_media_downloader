@@ -35,7 +35,10 @@ def plan(message, parsed, options):
             "directory": "Synthetic/" + str(n), "metadata": {"score": n, "collection": "docs"},
             "files": [{"path": "clip-" + str(n) + ".mp4", "media_id": "101", "role": "video"},
                       {"path": "poster.jpg", "media_id": "102", "role": "poster"},
-                      {"path": "metadata.txt", "text": "x" * 200, "role": "text"}]})
+                      {"path": "metadata.txt", "text": "x" * 200, "role": "text"},
+                      {"path": "clip-" + str(n) + ".nfo",
+                       "text": "<movie><title>作品 " + str(n) + "</title><rating>4.5</rating><customrating>PG</customrating><plot>Keep &amp; intact</plot></movie>",
+                       "role": "nfo"}]})
     return {"items": items}
 '''
 NOTES_PROVIDER = '''
@@ -246,7 +249,17 @@ def test_batch_scope_two_emby_rules_not_page_and_no_media_or_version_changes(wor
     world.add('rule-b', count=2, message=43)
     world.add('note-rule', count=2, message=44)
     before = rows(world)['archives']
-    files = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in (world.root / 'library').rglob('*') if p.is_file()}
+    nfo_paths = set()
+    for entry in before:
+        if entry['plugin_id'] == 'emby':
+            item = world.jobs.get(entry['job_id'])['result']['items'][entry['index']]
+            nfo_files = [file for file in item['files'] if file.get('role') == 'nfo']
+            assert len(nfo_files) == 1
+            nfo_paths.add(nfo_files[0]['path'])
+    index_path = world.root / 'library' / '.organizer' / 'index.json'
+    index_before = index_path.read_bytes()
+    files = {str(p): hashlib.sha256(p.read_bytes()).hexdigest()
+             for p in (world.root / 'library').rglob('*') if p.is_file() and p != index_path and p.name != 'reaction-refresh.lock'}
     version = {x['id']: x['version'] for x in world.engine.plugins.list()}
     jobs_before = world.jobs.list()['total']
     assert rows(world, q='作品 0', rule_ids=['rule-a'], limit=1)['total'] == 1
@@ -258,18 +271,68 @@ def test_batch_scope_two_emby_rules_not_page_and_no_media_or_version_changes(wor
     after = rows(world)['archives']
     old = {x['archive_id']: x for x in before}
     for entry in after:
-        for field in ('directory', 'deletion_revision', 'plugin_version', 'archived_at', 'rule_id'):
+        for field in ('directory', 'plugin_version', 'archived_at', 'rule_id'):
             assert entry[field] == old[entry['archive_id']][field]
         if entry['plugin_id'] == 'emby':
+            assert entry['deletion_revision'] != old[entry['archive_id']]['deletion_revision']
             assert entry['reaction_counts'] == [{'emoji': '👍', 'count': 9}]
             source = world.jobs.get(entry['job_id'])['result']['source']
             assert type(source['chat_id']) is str and type(source['message_id']) is str
+            import xml.etree.ElementTree as ET
+            item = world.jobs.get(entry['job_id'])['result']['items'][entry['index']]
+            nfo = next(file['path'] for file in item['files'] if file.get('role') == 'nfo')
+            root = ET.parse(nfo).getroot()
+            assert root.findtext('rating') == '0.9'
+            assert root.findtext('customrating') == 'PG'
+            assert root.findtext('plot') == 'Keep & intact'
     assert world.jobs.list()['total'] == jobs_before
     assert {x['id']: x['version'] for x in world.engine.plugins.list()} == version
-    assert {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in (world.root / 'library').rglob('*') if p.is_file()} == files
+    after_files = {str(p): hashlib.sha256(p.read_bytes()).hexdigest()
+                   for p in (world.root / 'library').rglob('*') if p.is_file() and p != index_path and p.name != 'reaction-refresh.lock'}
+    assert set(after_files) == set(files)
+    changed_files = {path for path, digest in files.items() if after_files[path] != digest}
+    assert changed_files == nfo_paths  # Only work-owned NFO artifacts may change.
+    assert index_path.read_bytes() != index_before  # The committed ledger records their new digests.
     again = world.post('/plugin-packages/emby/archive-actions/refresh_reactions', body)
     assert again.status_code == 202 and again.json['task']['id'] == identifier
     assert len(world.calls) == 2
+
+
+def test_batch_nfo_partial_failure_is_visible_and_retryable_without_repeat_source_fetch(world):
+    job = world.add(count=2)
+    original_files = world.jobs.get(job['id'])['result']['items']
+    nfos = [next(file['path'] for file in item['files'] if file.get('role') == 'nfo')
+            for item in original_files]
+    real_update = getattr(world.engine, 'update_archive_text', None)
+    assert callable(real_update), 'candidate engine must provide committed NFO text updates'
+    attempts = []
+
+    def fail_first(output_dir, reference, item_index, *, role, transform, allow_modified=False):
+        attempts.append(item_index)
+        if item_index == 0:
+            raise OSError('synthetic NFO/index failure')
+        return real_update(output_dir, reference, item_index, role=role, transform=transform,
+                           allow_modified=allow_modified)
+
+    world.engine.update_archive_text = fail_first
+    identifier, _ = world.start(identifier='1' * 32)
+    task = world.wait(identifier)
+    assert task['status'] == 'partial'
+    assert task['succeeded'] == 1 and task['unavailable'] == 1
+    assert len(world.calls) == 1  # A validated response is reused for the sibling item.
+    assert attempts.count(0) == 1 and attempts.count(1) == 1
+    import xml.etree.ElementTree as ET
+    assert ET.parse(nfos[0]).getroot().findtext('rating') == '4.5'
+    assert ET.parse(nfos[1]).getroot().findtext('rating') == '0.9'
+    saved = world.jobs.get(job['id'])['result']['source']
+    assert saved['reaction_counts'] == [{'emoji': '👍', 'count': 9}]
+
+    world.engine.update_archive_text = real_update
+    retry_id, _ = world.start(identifier='2' * 32)
+    retried = world.wait(retry_id)
+    assert retried['status'] == 'completed' and retried['succeeded'] == 2
+    assert len(world.calls) == 2
+    assert [ET.parse(path).getroot().findtext('rating') for path in nfos] == ['0.9', '0.9']
 
 
 def test_non_emby_collection_action_writes_and_reads_its_own_receipts(world):

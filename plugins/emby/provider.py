@@ -116,9 +116,11 @@ def archive_batch_item(service, entry, action, cache):
             from organizer_control.errors import UnavailableError
             raise UnavailableError('Telegram 运行时未连接')
         value = callback(entry['job_id'], entry['index'])
-        # Do not cache an unvalidated response; persisting it verifies exact source identity.
-        api.persist_reactions(service, entry['job_id'], entry['index'], value, expected_source=key)
+        # Cache only a validated response, but keep it if this work's NFO/index
+        # update fails: sibling works reuse the one source request safely.
+        api._validate_reaction_snapshot(service, entry['job_id'], entry['index'], value, expected_source=key)
         cache[key] = value
+        api.persist_reactions(service, entry['job_id'], entry['index'], value, expected_source=key)
     else:
         api.persist_reactions(service, entry['job_id'], entry['index'], cache[key], expected_source=key)
     return {'status': 'succeeded'}

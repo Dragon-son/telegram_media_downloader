@@ -365,8 +365,9 @@ domTest('Emby owns archive card and detail rendering while shared actions remain
     const card = f.byId('archives-list').querySelector('.emby-archive-card');
     assert.equal(card.dataset.archiveProvider, 'emby');
     assert.equal(card.querySelector('.archive-reaction-values').textContent, '👍 4');
-    const refresh = card.querySelector('[aria-label="刷新反应数量"]');
+    const refresh = card.querySelector('[aria-label="刷新反应并更新 NFO 评分"]');
     assert.ok(refresh);
+    assert.equal(refresh.title, '刷新反应并更新 NFO 评分');
     assert.ok(refresh.parentElement.classList.contains('emby-archive-reaction-row'));
     assert.equal(refresh.parentElement.nextElementSibling.classList.contains('archive-delete-controls'), true);
     assert.equal(card.querySelector('img'), null, 'untrusted poster URL must not render');

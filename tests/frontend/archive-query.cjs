@@ -11,8 +11,9 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
     sorts: [{ id: 'archived_at', label: '归档时间' }, { id: 'media_size', label: '媒体大小' }, { id: 'emby:total_reactions', plugin_name: 'Emby', label: '作品总反应数量' }, { id: 'notes:score', plugin_name: 'Notes', label: '分值' }],
     filters: [{ id: 'notes:score', plugin_name: 'Notes', label: '分值范围', type: 'number' },
       { id: 'notes:kind', plugin_name: 'Notes', label: '分类', type: 'select', options: [{ value: 'docs', label: '文档' }] }],
-    actions: [{ id: 'emby:refresh_reactions', local_id: 'refresh_reactions', plugin_id: 'emby', plugin_name: 'Emby', label: '刷新全部归档作品反应数量' },
-      { id: 'notes:mark', local_id: 'mark', plugin_id: 'notes', plugin_name: 'Notes', label: '生成插件凭据' }], unavailable: [],
+    actions: [{ id: 'emby:refresh_reactions', local_id: 'refresh_reactions', plugin_id: 'emby', plugin_name: 'Emby', label: '刷新全包反应并更新本地 NFO 评分',
+      description: '更新本插件及关联规则的全部归档作品本地 NFO；评分 = Telegram 各表情反应 count 之和 ÷ 10，保留小数且不封顶；已知空列表写 0，未知或读取失败不写 0；不改分类 customrating；不重新下载或重新整理。范围不受筛选和分页限制。' },
+    { id: 'notes:mark', local_id: 'mark', plugin_id: 'notes', plugin_name: 'Notes', label: '生成插件凭据' }], unavailable: [],
   };
   function setup() {
     const f = fixture({ hash: '#archives' });
@@ -105,6 +106,11 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
     try {
       await ready(f); f.input('archive-search', '兼容');
       await waitFor(() => gets(f).at(-1).query.q === '兼容');
+      const actionButton = f.byId('archive-function-menu').querySelector('[data-action="emby:refresh_reactions"]');
+      assert.equal(actionButton.textContent, 'Emby · 刷新全包反应并更新本地 NFO 评分');
+      assert.match(actionButton.title, /本地 NFO/);
+      assert.match(actionButton.title, /Telegram 各表情反应 count 之和 ÷ 10/);
+      assert.match(actionButton.title, /customrating/);
       f.server.overrides.set('GET /archive-actions/preview', async () => response({ plugin_id: 'emby', action: 'refresh_reactions', scope: 'plugin_all', total: 37, expected_revision: 'c'.repeat(64) }));
       f.server.overrides.set('POST /plugin-packages/emby/archive-actions/refresh_reactions', async call => {
         request = call;
@@ -116,6 +122,13 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       f.byId('archive-function-menu').querySelector('[data-action="emby:refresh_reactions"]').click();
       await waitFor(() => !!request && f.byId('archive-action-progress').textContent.includes('0/37'));
       assert.match(f.confirmMessages.at(-1), /全部 37 件.*关联规则/); assert.match(f.confirmMessages.at(-1), /不受当前筛选或分页限制/);
+      assert.match(f.confirmMessages.at(-1), /本地 NFO/);
+      assert.match(f.confirmMessages.at(-1), /Telegram 各表情反应 count 之和 ÷ 10/);
+      assert.match(f.confirmMessages.at(-1), /保留小数且不封顶/);
+      assert.match(f.confirmMessages.at(-1), /已知空列表写 0/);
+      assert.match(f.confirmMessages.at(-1), /未知或读取失败不写 0/);
+      assert.match(f.confirmMessages.at(-1), /不改分类 customrating/);
+      assert.match(f.confirmMessages.at(-1), /不重新下载或重新整理/);
       assert.deepEqual(Object.keys(request.body).sort(), ['confirm', 'expected_revision', 'request_id', 'scope']);
       assert.equal(request.options.headers['X-CSRF-Token'], 'fixture-csrf');
       assert.ok(f.calls.some(call => call.endpoint === `/archive-actions/${task.id}`));

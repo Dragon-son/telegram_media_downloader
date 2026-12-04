@@ -37,7 +37,7 @@
     values.textContent = counts.join(' · ') || (known ? '总反应 0' : '反应未获取');
     const checked = field(item, 'reaction_counts_checked_at');
     if (checked) values.title = `读取时间：${String(checked)}`;
-    const refresh = actions.actionButton(item, 'refresh_reactions', '刷新反应数量', 'refresh');
+    const refresh = actions.actionButton(item, 'refresh_reactions', '刷新反应并更新 NFO 评分', 'refresh');
     refresh.classList.add('emby-archive-reaction-refresh');
     row.append(values, refresh);
     return row;

@@ -1505,7 +1505,8 @@
     try {
       const preview = await api(`/archive-actions/preview?${new URLSearchParams({ plugin_id: spec.plugin_id, action: spec.local_id })}`);
       if (preview.plugin_id !== spec.plugin_id || preview.action !== spec.local_id || preview.scope !== 'plugin_all' || !Number.isInteger(preview.total) || preview.total < 0 || !/^[0-9a-f]{64}$/.test(preview.expected_revision)) throw new Error('插件操作范围预览无效');
-      if (!window.confirm(`${archiveOptionLabel(spec)}？\n\n范围：该插件全部 ${preview.total} 件归档作品，包含其关联规则，不受当前筛选或分页限制。\n不会重新下载、重新整理或改动作品文件。`)) return;
+      const description = typeof spec.description === 'string' ? spec.description.trim() : '';
+      if (!window.confirm(`${archiveOptionLabel(spec)}？\n\n${description ? `${description}\n\n` : ''}范围：该插件全部 ${preview.total} 件归档作品，包含其关联规则，不受当前筛选或分页限制。\n不会重新下载媒体或重新整理作品。`)) return;
       const bytes = new Uint8Array(16); crypto.getRandomValues(bytes); identifier = [...bytes].map(value => value.toString(16).padStart(2, '0')).join('');
       await api(`/plugin-packages/${encodeURIComponent(spec.plugin_id)}/archive-actions/${encodeURIComponent(spec.local_id)}`, { method: 'POST', body: { scope: 'plugin_all', confirm: true, expected_revision: preview.expected_revision, request_id: identifier }, expectedStatus: 202 });
       const task = validateArchiveTask((await api(`/archive-actions/${identifier}`)).task, identifier);
@@ -1648,7 +1649,7 @@
       await updateArchiveSnapshot(snapshot.records, snapshot.total);
       if (!deepEqual(returned, latest)) throw new Error('插件操作返回值与归档列表读回不一致，未确认结果。');
       if ($('detail-dialog').open && state.archiveDetailKey === key) archiveDetail(latest);
-      toast('插件操作已完成，并通过归档列表读回确认。');
+      toast('动作结果已读回确认。');
       return latest;
     } finally {
       state.archiveActionBusy = null;

@@ -7,6 +7,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
+import xml.etree.ElementTree as ET
 
 import pytest
 from werkzeug.serving import make_server
@@ -36,6 +37,7 @@ def plan(message, parsed, options):
             {"path": "fixture.mp4", "media_id": "101", "role": "video"},
             {"path": "poster.jpg", "media_id": "102", "role": "poster"},
             {"path": "description.txt", "text": "synthetic metadata", "role": "text"},
+            {"path": "fixture.nfo", "text": '<movie><title>Source ID fixture</title><rating>4.5</rating><customrating>PG</customrating><plot>Synthetic</plot></movie>', "role": "nfo"},
         ],
     }]}
 """
@@ -82,6 +84,7 @@ class ArchiveHTTP:
         self.output = root / "archive"
         result = self.engine.organize("emby", self.source, paths, self.output,
                                        {"plugin_version": self.plugin_version})
+        self.initial_files = copy.deepcopy(result["items"][0]["files"])
         for file in result["items"][0]["files"]:
             if file.get("media_id") in SYNTHETIC_MEDIA:
                 assert Path(file["path"]).read_bytes() == SYNTHETIC_MEDIA[file["media_id"]]
@@ -186,31 +189,48 @@ def archive_http(tmp_path):
 def test_refresh_reactions_public_http_preserves_source_id_representation(archive_http, mode, record_property):
     world = archive_http(mode)
     before = world.persisted_source()
+    nfo_file = next(file for file in world.initial_files if file.get("role") == "nfo")
+    nfo_path = Path(nfo_file["path"])
+    nfo_before = nfo_path.read_bytes()
+    assert ET.fromstring(nfo_before).findtext("customrating") == "PG"
+    media_before = {file["media_id"]: Path(file["path"]).read_bytes()
+                    for file in world.initial_files if file.get("media_id") in SYNTHETIC_MEDIA}
+    assert media_before == SYNTHETIC_MEDIA
     action_status, body = world.action()
     # Complete the same authenticated GET -> POST -> GET cycle even in the red
     # gate: a 503 must not hide a successful durable update from this regression.
     reread = world.listing()["archives"][0]
     persisted = world.persisted_source()
+    nfo_after = nfo_path.read_bytes()
+    nfo_root = ET.fromstring(nfo_after)
+    media_after = {file["media_id"]: Path(file["path"]).read_bytes()
+                   for file in world.initial_files if file.get("media_id") in SYNTHETIC_MEDIA}
     assert world.calls == [(world.job_id, 0)]
     assert persisted["reaction_counts"] == REFRESHED_COUNTS
     assert persisted["reaction_counts_checked_at"] == REFRESHED_CHECKED_AT
     assert reread["reaction_counts"] == REFRESHED_COUNTS
     assert reread["reaction_counts_checked_at"] == REFRESHED_CHECKED_AT
+    assert nfo_after != nfo_before
+    assert nfo_root.tag == "movie"
+    assert nfo_root.findtext("rating") == "1.1"
+    assert nfo_root.findtext("customrating") == "PG"
+    assert nfo_root.findtext("title") == "Source ID fixture"
+    assert media_after == media_before
     for field in ("chat_id", "message_id"):
         assert persisted[field] == before[field] == world.source[field]
         assert type(persisted[field]) is type(before[field]) is type(world.source[field])
         record_property("before_" + field + "_type", type(before[field]).__name__)
         record_property("persisted_" + field + "_type", type(persisted[field]).__name__)
     assert reread["archive_id"] == world.archive["archive_id"]
-    assert reread["deletion_revision"] == world.archive["deletion_revision"]
+    assert reread["deletion_revision"] != world.archive["deletion_revision"]
     record_property("representation", mode)
     record_property("action_status", action_status)
     record_property("callback_calls", len(world.calls))
     record_property("archive_id_stable", True)
-    record_property("deletion_revision_stable", True)
+    record_property("deletion_revision_changed", True)
     assert action_status == 200, body
     assert body["archive"]["archive_id"] == world.archive["archive_id"]
-    assert body["archive"]["deletion_revision"] == world.archive["deletion_revision"]
+    assert body["archive"]["deletion_revision"] == reread["deletion_revision"]
     assert body["reaction_counts"] == REFRESHED_COUNTS
     assert body["reaction_counts_checked_at"] == REFRESHED_CHECKED_AT
 
