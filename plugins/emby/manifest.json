@@ -21,7 +21,7 @@
         {"value": "known", "label": "已获取"}, {"value": "unknown", "label": "未获取"}
       ]}
     ],
-    "actions": [{"id": "refresh_reactions", "label": "刷新全包反应并更新本地 NFO 评分", "description": "更新本插件及关联规则的全部归档作品本地 NFO；评分 = Telegram 各表情反应 count 之和 ÷ 10，保留小数且不封顶；已知空列表写 0，未知或读取失败不写 0；不改分类 customrating；不重新下载或重新整理。范围不受筛选和分页限制。"}]
+    "actions": [{"id": "refresh_reactions", "label": "刷新全包反应并更新本地 NFO 评分", "description": "更新本插件及关联规则的全部归档作品本地 NFO；评分 = Telegram 各表情反应 count 之和 ÷ 10，保留小数且不封顶；已知空列表写 0，未知或读取失败不写 0；不改分类 customrating；不重新下载媒体；规则更新时先按最新计划更新文件与索引，保留扫描器扩展字段，再评分。范围不受筛选和分页限制。"}]
   },
   "channel_fields": [
     {

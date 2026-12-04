@@ -245,6 +245,7 @@ def test_first_match_priority_and_preview_share_actual_worker_decisions(h):
 
 
 def test_queued_selected_second_rule_survives_reorder_new_versions_and_options(h):
+    """Keep the selected rule/parameters; its latest rejection forbids bytes."""
     install(h, 'a', script('A'))
     install(h, 'b', script('B'))
     channel = save(h)
@@ -259,9 +260,11 @@ def test_queued_selected_second_rule_survives_reorder_new_versions_and_options(h
         assert await rt.process_pending_once()
         return h.jobs.get(job['id'])
     job = asyncio.run(run())
-    assert job['status'] == 'completed', job
-    assert job['plugin_id'] == 'b' and job['plugin_version'] == 1
-    assert (h.root / 'out/B-out/policy.txt').read_text() == 'B-out'
+    assert job['status'] == 'skipped', job
+    assert job['plugin_id'] == 'b' and job['plugin_version'] == 2
+    assert job['snapshot']['plugin_options']['prefix'] == 'B-out'
+    assert h.downloads == []
+    assert not (h.root / 'out/B-out').exists()
     assert not (h.root / 'out/changed').exists()
 
 
@@ -291,6 +294,7 @@ def test_current_tighter_safety_policy_stops_pinned_job_before_bytes(h, mutation
 
 
 def test_backfill_pins_whole_route_order_versions_options_and_author_policy(h):
+    """Freeze route order/options, but resolve latest versions for this scan."""
     install(h, 'a', script('*'))
     install(h, 'b', script('*'))
     channel = save(h)
@@ -306,8 +310,12 @@ def test_backfill_pins_whole_route_order_versions_options_and_author_policy(h):
         assert await rt.process_pending_once()
         children = [j for j in h.jobs.list()['jobs'] if j['kind'] == 'telegram_message']
         assert len(children) == 1
-        assert children[0]['plugin_id'] == 'a'
+        assert children[0]['plugin_id'] == 'b'
         assert children[0]['plugin_version'] == 1
+        trace = children[0]['payload']['decision']['trace']
+        assert [(row['plugin_id'], row['plugin_version'], row['status']) for row in trace] == [
+            ('a', 2, 'unmatched'), ('b', 1, 'matched')]
+        assert children[0]['snapshot']['plugin_options']['prefix'] == 'B-out'
         assert await rt.process_pending_once()
         return h.jobs.get(children[0]['id'])
     job = asyncio.run(run())

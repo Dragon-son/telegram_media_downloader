@@ -961,6 +961,16 @@ class TelegramRuntime:
         channel = await self._resolve_channel(channel, job)
         payload = job.get("payload") or {}
         plugin_options = _job_options(job, self.packages)
+        routing_policy = job.get('snapshot') or {}
+        if routing_policy.get('routing_mode') == 'first_match':
+            routing_policy = routing.freeze(routing_policy, self.service.engine, self.packages, latest=True)
+            versions = {rule['plugin_id']: rule['plugin_version'] for rule in routing_policy['organizer_rules']}
+            version = versions.get(job.get('plugin_id'))
+        else:
+            version = _plugin_version(getattr(self.service, 'engine', None), job.get('plugin_id')) if job.get('plugin_id') else None
+        if version is not None:
+            job = dict(job, plugin_version=version)
+            await self._update_job(job['id'], plugin_version=version)
         raw_spec = payload.get("spec")
         if not isinstance(raw_spec, dict):
             raw_spec = {key: payload[key] for key in ("start_id", "end_id", "limit", "date_start", "date_end") if key in payload}
@@ -992,9 +1002,9 @@ class TelegramRuntime:
             await self._scan_id_range(
                 current, cursor + 1, page_end, cursor_key,
                 date_start=spec.get("date_start"), date_end=spec.get("date_end"),
-                expected_plugin_id=job.get("plugin_id"), plugin_version=job.get("plugin_version"),
+                expected_plugin_id=job.get("plugin_id"), plugin_version=version,
                 plugin_options=plugin_options,
-                routing_policy=job.get('snapshot') or {},
+                routing_policy=routing_policy,
             )
             self._assert_current_channel(self._find_channel(channel["id"]), job)
             cursor = page_end
@@ -1449,10 +1459,20 @@ class TelegramRuntime:
         if not isinstance(message, dict):
             raise ValidationError("消息任务缺少安全的 JSON 源数据")
         self._assert_current_channel(channel, job)
-        # Always re-parse using the pinned plugin and current allowlist before
-        # any download, including retries of a previously failed job.
-        version = job.get("plugin_version")
         plugin_options = _job_options(job, self.packages)
+        # Resolve once per execution/retry. Every later preview/publication uses
+        # that immutable version, even if the working rule is saved meanwhile.
+        try:
+            preview = await self._call_engine('preview', job['plugin_id'], message,
+                                              _preview_options(message, None, plugin_options, (job.get('snapshot') or {}).get('authors', [])))
+        except RuleMatchSkip as exc:
+            await self._update_job(job['id'], plugin_version=exc.decision['plugin_version'])
+            raise _PolicySkip(exc.reason) from None
+        version = preview.get('plugin_version') if isinstance(preview, dict) else None
+        if type(version) is not int or version < 1:
+            raise UnavailableError('无法确认最新保存规则版本，未执行旧版本')
+        job = dict(job, plugin_version=version)
+        await self._update_job(job['id'], plugin_version=version)
         await self._assert_job_policy(channel, job, message, version, plugin_options)
         self._assert_current_channel(self._find_channel(channel["id"]), job)
         if not self._download_filter_accepts(channel, message):
@@ -1462,7 +1482,23 @@ class TelegramRuntime:
         output_dir = str((job.get('snapshot') or {}).get('output_dir') or channel.get('output_dir') or '')
         if not output_dir:
             raise ValidationError("频道尚未配置 output_dir")
-        if (payload.get("stage") == "metadata_refresh"
+        cached_paths = {}
+        archived_ids = set()
+        reader = getattr(getattr(self.service, 'engine', None), 'read_archive', None)
+        if callable(reader):
+            try:
+                committed = await self._call_engine('read_archive', output_dir, {
+                    'plugin_id': job['plugin_id'], 'plugin_version': 1, 'source': message, 'items': []})
+            except FileNotFoundError:
+                committed = None
+            if isinstance(committed, dict):
+                cached_paths = {file['media_id']: file['path'] for item in committed['items']
+                                for file in item['files'] if 'media_id' in file}
+                archived_ids = {entry['id'] for entry in committed['source']['media']}
+        if cached_paths:
+            payload['media_paths'] = {**(payload.get('media_paths') or {}), **cached_paths}
+        if (archived_ids and all(entry['id'] in archived_ids for entry in message.get('media', []))
+                or payload.get("stage") == "metadata_refresh"
                 or (payload.get("stage") == "organizing" and payload.get("media_paths"))):
             await self._organize_job(job, payload, channel, output_dir)
             return
@@ -1470,12 +1506,16 @@ class TelegramRuntime:
             raise UnavailableError("未配置 legacy_download 适配器")
         await self._update_job(job["id"], status="downloading", step="downloading", progress=0)
         self._assert_current_channel(self._find_channel(channel["id"]), job)
-        media_paths = dict(payload.get("downloaded_media_paths") or {})
+        media_paths = {**(payload.get("downloaded_media_paths") or {}), **cached_paths}
         media_ids = [int(value) for value in payload.get("media_message_ids", [])]
         node = self._make_node(message["chat_id"])
         node.organizer_policy = self._execution_policy(channel, job)
         for index, message_id in enumerate(media_ids):
             key = str(message_id)
+            if key in archived_ids:
+                # Missing previously archived bytes are a visible organize
+                # failure, never authority for an implicit network re-download.
+                continue
             if key in media_paths and Path(media_paths[key]).is_file():
                 continue
             self._assert_current_channel(self._find_channel(channel["id"]), job)
@@ -1533,8 +1573,21 @@ class TelegramRuntime:
                                    error="整理阶段失败；媒体已下载，可重试整理", payload=payload)
             return
         self._assert_current_channel(self._find_channel(channel["id"]), job)
+        old_result = job.get('result')
+        if (isinstance(old_result, dict) and isinstance(old_result.get('source'), dict)
+                and isinstance(result, dict) and isinstance(result.get('source'), dict)):
+            from .jobs import stable_archive_result
+            # The committed tombstones are required when a deleted item kept an
+            # old job offset; read through normal recovery before adopting it.
+            read = getattr(getattr(self.service, 'engine', None), 'read_archive', None)
+            committed = await self._call_engine('read_archive', output_dir, old_result) if callable(read) else result
+            if committed and self.packages is not None:
+                committed = dict(committed, archive_identity_owner=old_result.get('archive_identity_owner',
+                    self.packages.owner(old_result, job, resolve_rules=False)))
+            result = stable_archive_result(old_result, committed or result)
         await self._update_job(job["id"], status="completed", step="completed", progress=100,
-                               payload={**payload, "stage": "completed"}, result=_json_value(result))
+                               payload={**payload, "stage": "completed"}, result=_json_value(result),
+                               plugin_version=job['plugin_version'])
 
     async def _assert_author_allowed(self, channel, plugin_id, message, version, plugin_options=None):
         # Parsing always runs before media download; an empty allowlist accepts
@@ -1544,6 +1597,10 @@ class TelegramRuntime:
                 "preview", plugin_id, message, _preview_options(message, version, plugin_options, channel.get('authors', [])))
         except RuleMatchSkip as exc:
             raise _PolicySkip(exc.reason) from None
+        self._assert_preview_allowed(channel, message, preview)
+
+    @staticmethod
+    def _assert_preview_allowed(channel, message, preview):
         metadata = preview.get("metadata", {}) if isinstance(preview, dict) else {}
         author = str(metadata.get("author") or "").strip().lstrip("#").strip()
         allowed = [str(value).strip().lstrip("#").strip() for value in (channel.get("authors") or [])]

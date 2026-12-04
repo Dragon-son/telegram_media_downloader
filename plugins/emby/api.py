@@ -29,7 +29,7 @@ def _source_message_link(source):
 
 
 def _validated_source(service, job_id, index, expected_source=None):
-    job = service.jobs.get(job_id)
+    job = service._sync_archive_job(service.jobs.get(job_id))
     result = job.get('result') or {}
     items = result.get('items') if isinstance(result, dict) else None
     if (job.get('status') != 'completed' or not isinstance(items, list)
@@ -58,11 +58,12 @@ def refresh_reactions(service, job_id, index):
     if type(index) is not int or index < 0:
         raise ValidationError('归档序号必须是非负整数')
     job, source, chat_id, message_id = _validated_source(service, job_id, index)
+    version = service.latest_archive_rule(job_id)
     callback = getattr(service.runtime, 'refresh_archive_reactions', None) if service.runtime else None
     if not callable(callback):
         raise UnavailableError('Telegram 运行时未连接，暂时无法刷新反应数量')
     value = callback(job_id, index)
-    return persist_reactions(service, job_id, index, value, expected_source=(chat_id, message_id))
+    return persist_reactions(service, job_id, index, value, expected_source=(chat_id, message_id), plugin_version=version)
 
 
 def _validate_reaction_snapshot(service, job_id, index, value, expected_source=None):
@@ -223,18 +224,24 @@ def _verify_nfo_readback(service, job, index, fs, committed):
             raise ConflictError('NFO 提交后的实际内容读回不一致')
 
 
-def persist_reactions(service, job_id, index, value, expected_source=None):
+def persist_reactions(service, job_id, index, value, expected_source=None, *, plugin_version=None):
     """Persist only this selected work under its server-owned output-root lock."""
     (job, _source, chat_id, message_id, *_rest) = _validate_reaction_snapshot(
         service, job_id, index, value, expected_source)
+    if plugin_version is None:
+        plugin_version = service.latest_archive_rule(job_id)
     with _reaction_refresh_lock(service, job, index) as fs:
         return _persist_reactions_locked(service, job_id, index, value,
-                                         (chat_id, message_id), fs)
+                                         (chat_id, message_id), fs, plugin_version)
 
 
-def _persist_reactions_locked(service, job_id, index, value, expected_source, fs):
+def _persist_reactions_locked(service, job_id, index, value, expected_source, fs, plugin_version):
     # Fetch again AFTER waiting: neither a previously checked source nor a
     # previously selected root is authority to write a different current job.
+    (job, source, chat_id, message_id, counts, checked_at, chat_title,
+     source_url) = _validate_reaction_snapshot(service, job_id, index, value, expected_source)
+    _locked_archive_record(service, job, index, fs)
+    service.ensure_archive_rule(job_id, index, plugin_version)
     (job, source, chat_id, message_id, counts, checked_at, chat_title,
      source_url) = _validate_reaction_snapshot(service, job_id, index, value, expected_source)
     _locked_archive_record(service, job, index, fs)
@@ -269,7 +276,7 @@ def _persist_reactions_locked(service, job_id, index, value, expected_source, fs
     try:
         _locked_archive_record(service, saved, index, fs)
         committed = _update_nfo_rating(service, saved, index, rating)
-        latest = service.jobs.get(job_id)
+        latest = service._sync_archive_job(service.jobs.get(job_id))
         latest_result = latest.get('result') or {}
         latest_source = latest_result.get('source') if isinstance(latest_result, dict) else None
         if latest_source != stored_source:

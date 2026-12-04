@@ -39,6 +39,59 @@ def pagination(limit, offset):
         raise ValidationError('offset 必须是非负整数')
 
 
+def stable_archive_result(previous, committed):
+    """Adopt a commit without moving existing job/index URLs or tombstones."""
+    from organizer.engine import _source_key
+    if (_source_key(previous['plugin_id'], previous['source']) !=
+            _source_key(committed['plugin_id'], committed['source'])):
+        raise ConflictError('归档来源或规则身份已变化')
+    records = {item['key']: item for item in committed['items']}
+    upgraded = previous.get('plugin_version') != committed.get('plugin_version')
+    if len(records) != len(committed['items']):
+        raise ConflictError('归档提交包含重复稳定 key')
+    selected, seen = [], set()
+    for old in previous['items']:
+        key = old['key']
+        if key in seen:
+            raise ConflictError('归档任务包含重复稳定 key')
+        seen.add(key)
+        current = records.get(key)
+        if current is not None:
+            if old.get('archive_deleted') or any(old.get(field) != current.get(field) for field in ('directory', 'relative_directory')):
+                raise ConflictError('归档稳定目录已变化或已删除作品被恢复')
+            if upgraded:
+                selected.append(current)
+            else:
+                # Mutable schema/card fields are not corrected from an older
+                # publication: that would silently enable degraded actions.
+                # Same-version sidecar commits only refresh matching file facts.
+                files = old.get('files')
+                identity = lambda entries: [(entry.get('relative_path'), entry.get('role'), entry.get('media_id')) for entry in entries]
+                if isinstance(files, list) and identity(files) == identity(current['files']):
+                    selected.append(dict(old, files=current['files']))
+                else:
+                    selected.append(old)
+        elif old.get('archive_deleted') or key in committed.get('_deleted', {}):
+            selected.append(dict(old, archive_deleted=old.get('archive_deleted') or now()))
+        else:
+            raise ConflictError('最新归档缺少已有作品，未改写任务结果')
+    selected.extend(item for item in committed['items'] if item['key'] not in seen)
+    result = ({key: value for key, value in committed.items() if not key.startswith('_')}
+              if upgraded else dict(previous))
+    if 'archive_identity_owner' in previous:
+        result['archive_identity_owner'] = previous['archive_identity_owner']
+    result['items'] = selected
+    # Telegram identity representations and separately refreshed snapshots are
+    # owned by SQLite; an index-only read must not erase a newer reaction read.
+    source = dict(result['source'])
+    for field in ('chat_id', 'message_id', 'media_group_id', 'reaction_counts',
+                  'reaction_counts_checked_at', 'chat_title', 'chat_type', 'source_url'):
+        if field in previous['source']:
+            source[field] = previous['source'][field]
+    result['source'] = source
+    return result
+
+
 class JobStore:
     def __init__(self, db_path, recover=True, secrets_provider=None):
         self.path = Path(db_path).absolute()
@@ -203,7 +256,7 @@ class JobStore:
                                  status=status, step=step)
 
     def _update(self, conn, job_id, **fields):
-        allowed = {'status', 'step', 'progress', 'error', 'result', 'payload'}
+        allowed = {'status', 'step', 'progress', 'error', 'result', 'payload', 'plugin_version'}
         if set(fields) - allowed:
             raise ValidationError('不可更新的任务字段: ' + ', '.join(sorted(set(fields) - allowed)))
         row = self._get(conn, job_id)
@@ -223,7 +276,9 @@ class JobStore:
                 raise ValidationError('progress 必须是 0..100 的有限数字')
         if 'error' in fields and fields['error'] is not None:
             fields['error'] = self._clean(fields['error'])
-        sql_values = {k: (encode(v) if k in JSON_FIELDS else v) for k, v in fields.items()}
+        if 'plugin_version' in fields and (type(fields['plugin_version']) is not int or fields['plugin_version'] < 1):
+            raise ValidationError('plugin_version 必须是正整数')
+        sql_values = {k: (encode(v) if k in JSON_FIELDS or k == 'plugin_version' else v) for k, v in fields.items()}
         if sql_values:
             sql_values['updated_at'] = now()
             conn.execute('UPDATE jobs SET ' + ','.join(k + '=?' for k in sql_values) + ' WHERE id=?',
@@ -421,6 +476,25 @@ class JobStore:
             result['source'] = source
             conn.execute('UPDATE jobs SET result=?,updated_at=? WHERE id=?',
                          (encode(result), now(), str(job_id)))
+            return self._get(conn, job_id)
+
+    def sync_archive_result(self, job_id, committed):
+        """Repair the index/SQLite commit gap, retaining stable item offsets."""
+        with self._connection() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            job = self._get(conn, job_id)
+            if job['status'] != 'completed':
+                raise ConflictError('仅已完成归档可同步提交结果')
+            old = job.get('result')
+            if not isinstance(old, dict) or not isinstance(old.get('items'), list):
+                raise ConflictError('归档任务缺少真实引擎结果')
+            if (job.get('plugin_id') not in (None, committed['plugin_id']) or
+                    committed['plugin_version'] < old.get('plugin_version', 1)):
+                raise ConflictError('归档规则身份或版本已变化')
+            result = stable_archive_result(old, committed)
+            if result != old:
+                conn.execute('UPDATE jobs SET result=?,plugin_version=?,updated_at=? WHERE id=?',
+                             (encode(result), encode(committed['plugin_version']), now(), str(job_id)))
             return self._get(conn, job_id)
 
     def mark_archive_deleted(self, reference, item_index, revision):

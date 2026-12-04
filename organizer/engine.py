@@ -301,6 +301,8 @@ class OrganizerEngine:
                     raise OrganizerError("Invalid archive index")
                 self._recover(fs, index)
                 previous = index["archives"].get(source_key)
+                if previous and previous.get('plugin_version', 0) > snapshot['version']:
+                    raise OrganizerError('A newer rule already published this source; retry the latest rule')
                 if previous:
                     known_ids = {entry["id"] for entry in previous["source"]["media"]}
                     current_ids = {entry["id"] for entry in message["media"]}
@@ -311,10 +313,15 @@ class OrganizerEngine:
                     removed = [i for i in items if i["key"] in previous["_deleted"]]
                     items = [i for i in items if i["key"] not in previous["_deleted"]]
                     if not items:
+                        if previous['items']:
+                            raise OrganizerError('Latest plan omitted every live work; refusing a tombstone-only refresh')
                         return _public(previous)
                     removed_media = {f["media_id"] for i in removed for f in i["files"] if "media_id" in f}
                     kept_media = {f["media_id"] for i in items for f in i["files"] if "media_id" in f}
                     required = sorted(set(required) - (removed_media - kept_media))
+                if previous and ({item['key'] for item in previous['items']} -
+                                 {item['key'] for item in items}):
+                    raise OrganizerError("Latest plan omitted an existing work; refusing to delete sibling archives")
                 for old in previous["items"] if previous else []:
                     self._assert_owned(fs, old["relative_directory"], source_key)
                 sources = self._sources(fs, message, required, paths, previous)
@@ -327,6 +334,55 @@ class OrganizerEngine:
             raise OrganizerError("Archive I/O failed; no unfinished post was intentionally published") from error
         except (TypeError, UnicodeError) as error:
             raise OrganizerError("Invalid JSON or filesystem input") from error
+
+    def read_archive(self, output_dir, reference):
+        """Recover and read a committed source for trusted job reconciliation.
+
+        A saved job may lag an index commit. Version equality is deliberately
+        not required here, but source, stable keys, directories and every live
+        transaction-bound ownership marker still are. No rules are executed.
+        """
+        source_key = _source_key(reference['plugin_id'], reference['source'])
+        with SecureFS(output_dir, create=False) as fs, fs.lock('.organizer/archive.lock'):
+            index = fs.read_json(INDEX, None)
+            if index is None:
+                return None
+            if not isinstance(index, dict) or index.get('schema') != 1 or not isinstance(index.get('archives'), dict):
+                raise OrganizerError('Invalid archive index')
+            fs.mkdir('.organizer/transactions')
+            fs.mkdir('.organizer/staging')
+            self._recover(fs, index)
+            index = fs.read_json(INDEX)
+            if not isinstance(index, dict) or not isinstance(index.get('archives'), dict):
+                raise OrganizerError('Invalid recovered archive index')
+            committed = index['archives'].get(source_key)
+            if committed is None:
+                return None
+            if (committed.get('plugin_id') != reference['plugin_id'] or
+                    type(committed.get('plugin_version')) is not int or
+                    committed['plugin_version'] < reference.get('plugin_version', 1)):
+                raise OrganizerError('Committed archive rule identity changed')
+            records = {item['key']: item for item in committed['items']}
+            for item in reference['items']:
+                record = records.get(item.get('key'))
+                if record is None:
+                    receipt = committed.get('_deleted', {}).get(item.get('key'))
+                    if (not isinstance(receipt, dict) or
+                            set(receipt) != {'transaction', 'revision', 'journal_digest'} or
+                            not _deletion._hex(receipt.get('transaction'), 32) or
+                            not _deletion._hex(receipt.get('revision'), 64) or
+                            not _deletion._hex(receipt.get('journal_digest'), 64)):
+                        raise OrganizerError('Committed archive lost a stable item key')
+                elif any(item.get(field) != record.get(field) for field in ('directory', 'relative_directory')):
+                    raise OrganizerError('Committed archive directory changed')
+            for record in committed['items']:
+                directory = validate_relative(record['relative_directory'])
+                if record['directory'] != os.path.join(fs.root, directory):
+                    raise OrganizerError('Invalid committed archive directory')
+                marker = self._assert_owned(fs, directory, source_key, committed['_txn'])
+                if marker.get('key') != record['key']:
+                    raise OrganizerError('Committed archive stable key mismatch')
+            return committed
 
     def _archive_item_operation(self, output_dir, reference, item_index, revision=None):
         if (not isinstance(reference, dict) or not isinstance(reference.get("items"), list) or
@@ -479,7 +535,13 @@ class OrganizerEngine:
         if previous and previous.get("_deleted"):
             manifest["_deleted"] = previous["_deleted"]
         journal_written = False
+        text_checks = {}
+        previous_by_key = {item['key']: item for item in previous['items']} if previous else {}
         try:
+            package = self.packages.get(snapshot.get('package_id', snapshot['id']))
+            hooks = package.hooks if package and previous else None
+            merge_text = getattr(hooks, 'merge_archive_text', None)
+            merge_roles = getattr(hooks, 'preserved_text_roles', ())
             for index_number, (item, directory) in enumerate(zip(items, directories)):
                 staging_directory = stage + "/new/" + str(index_number)
                 fs.mkdir(staging_directory)
@@ -494,6 +556,31 @@ class OrganizerEngine:
                         record.update({"media_id": file["media_id"], "size": source.before.st_size, "transfer": fs.transfer(source, staged_file)})
                     else:
                         data = file["text"].encode("utf-8")
+                        old_item = previous_by_key.get(item['key'])
+                        if old_item and file['role'] in merge_roles and callable(merge_text):
+                            candidates = [relative]
+                            old_files = [entry for entry in old_item['files'] if entry.get('role') == file['role']]
+                            if any(entry.get('relative_path') == relative and entry not in old_files for entry in old_item['files']):
+                                raise OrganizerError('Preserved text target was owned by a different role')
+                            if any(entry.get('transfer') != 'generated' or 'media_id' in entry for entry in old_files):
+                                raise OrganizerError('Only generated text can be preserved during replan')
+                            candidates.extend(entry['relative_path'] for entry in old_files)
+                            existing = []
+                            for candidate in dict.fromkeys(candidates):
+                                validate_relative(candidate)
+                                if not candidate.startswith(directory + '/'):
+                                    raise OrganizerError('Preserved text escaped its stable archive directory')
+                                try:
+                                    content, parent_sig, file_sig = fs.read_bytes_checked(candidate, 1024 * 1024)
+                                except FileNotFoundError:
+                                    if candidate == relative and not any(entry['relative_path'] == candidate for entry in old_files):
+                                        continue
+                                    raise
+                                existing.append(content)
+                                text_checks[candidate] = (parent_sig, file_sig)
+                            data = merge_text(file['role'], data, existing)
+                            if type(data) is not bytes or len(data) > 1024 * 1024:
+                                raise OrganizerError('Merged archive text must be bounded bytes')
                         fs.write_bytes(staged_file, data)
                         record.update({"size": len(data), "transfer": "generated"})
                     record["sha256"] = _deletion.digest_file(fs, staged_file)
@@ -508,6 +595,10 @@ class OrganizerEngine:
                 manifest["items"].append(result)
             for source in sources.values():
                 source.unchanged()
+            for path, signatures in text_checks.items():
+                _data, parent_sig, file_sig = fs.read_bytes_checked(path, 1024 * 1024)
+                if (parent_sig, file_sig) != signatures:
+                    raise OrganizerError('Archive text changed during replan; retry')
             # ALL files and ALL items exist and have been fsynced before the
             # first public rename. A durable journal supports crash recovery.
             moves = []

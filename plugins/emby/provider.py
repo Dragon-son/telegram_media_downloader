@@ -6,6 +6,13 @@ from .api import _source_message_link
 from .schemas import archive as archive_schema
 from .schemas import options as option_schema
 
+preserved_text_roles = ('nfo',)
+
+
+def merge_archive_text(role, generated, existing):
+    from .nfo import merge_rule_nfo
+    return merge_rule_nfo(generated, existing) if role == 'nfo' else generated
+
 
 def default_options():
     return dict(option_schema.DEFAULT_OPTIONS)
@@ -109,6 +116,11 @@ def archive_batch_item(service, entry, action, cache):
         raise ValidationError('不支持的 Emby 批量动作')
     from . import api
     _job, _source, chat_id, message_id = api._validated_source(service, entry['job_id'], entry['index'])
+    rule_id = (_job.get('result') or {}).get('plugin_id', _job.get('plugin_id'))
+    versions = cache.setdefault('_rule_versions', {})
+    if rule_id not in versions:
+        versions[rule_id] = service.latest_archive_rule(entry['job_id'])
+    version = versions[rule_id]
     key = (chat_id, message_id)
     if key not in cache:
         callback = getattr(service.runtime, 'refresh_archive_reactions', None) if service.runtime else None
@@ -120,7 +132,7 @@ def archive_batch_item(service, entry, action, cache):
         # update fails: sibling works reuse the one source request safely.
         api._validate_reaction_snapshot(service, entry['job_id'], entry['index'], value, expected_source=key)
         cache[key] = value
-        api.persist_reactions(service, entry['job_id'], entry['index'], value, expected_source=key)
+        api.persist_reactions(service, entry['job_id'], entry['index'], value, expected_source=key, plugin_version=version)
     else:
-        api.persist_reactions(service, entry['job_id'], entry['index'], cache[key], expected_source=key)
+        api.persist_reactions(service, entry['job_id'], entry['index'], cache[key], expected_source=key, plugin_version=version)
     return {'status': 'succeeded'}

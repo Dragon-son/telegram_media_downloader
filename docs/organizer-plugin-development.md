@@ -34,7 +34,7 @@ def plan(message, parsed, options):
 - `chat_title`、`caption`、`date`、`source_url`
 - `media`：媒体数组，每项至少有字符串形式的 `id` 和 `type`，也可有 `file_name`、`mime_type`、`size`
 
-`options` 是有限 JSON。队列任务使用 `options.plugin_version` 固定执行版本；规则不能依赖未写入合同的字段，也不能读取应用密钥、Telegram session 或 sender 对象。
+`options` 是有限 JSON。运行时每次执行先解析最新保存规则，再使用 `options.plugin_version` 固定本次操作版本；规则不能依赖未写入合同的字段，也不能读取应用密钥、Telegram session 或 sender 对象。
 
 `parse` 至少返回：
 
@@ -114,7 +114,7 @@ def plan(message, parsed, options):
 
 ## 7. 版本与编辑
 
-插件 ID 是稳定标识，版本号为单调递增的正整数。创建、编辑、重命名和回退都会产生新的不可变版本；队列任务必须保存预览返回的版本，执行和重试时继续使用该版本，不跟随当前工作脚本漂移。
+插件 ID 是稳定标识，版本号为单调递增的正整数。创建、编辑、重命名和回退都会产生新的不可变版本；入队版本保留审计意义，实际执行/重试以及归档显式刷新会在操作开始解析同一规则最新保存版本，后续 preview/organize 固定该版本，期间保存不使操作漂移。参数、来源和输出根仍用任务快照并重验安全条件。保存不自动全库改写；版本变更的归档刷新先复用媒体重新计划并同步索引/任务结果，不回退旧规则。稳定 item.key 不应变化；新计划遗漏已有未删除 key 会明确失败。
 
 活动工作脚本、用户参数、不可变版本分别保存在 `state_dir/data/plugins/<id>/` 下的 `settings/` 与 `state/`；展示生成物在 `generated/`。旧共享 scripts/versions 经安全迁移后不再作为活动路径。直接编辑当前工作脚本时，注册表下次读取校验哈希并记新版本；默认值只初始化缺失状态，升级不覆盖用户脚本。迁移保持旧版本和队列快照不变，不手工改索引。
 

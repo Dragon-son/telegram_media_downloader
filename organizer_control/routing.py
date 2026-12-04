@@ -124,11 +124,11 @@ def channel_patch(existing, patch, catalog=None, state_dir=None):
     return result
 
 
-def freeze(channel, engine, catalog=None):
+def freeze(channel, engine, catalog=None, *, latest=False):
     result = copy.deepcopy(dict(channel))
     normalized = configuration(channel, catalog, frozen=True)
     for rule in normalized['organizer_rules']:
-        if 'plugin_version' not in rule:
+        if latest or 'plugin_version' not in rule:
             saved = engine.plugins.get(rule['plugin_id'])
             rule['plugin_version'] = saved['version']
             if normalized['routing_mode'] == 'first_match' and rule['enabled'] and saved.get('supports_match') is not True:

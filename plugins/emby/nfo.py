@@ -210,3 +210,73 @@ def set_direct_rating(data, value):
     if len(updated) > MAX_NFO_BYTES:
         raise ValueError("updated NFO exceeds the size limit")
     return updated
+
+
+def _movie_children(data):
+    """Validate bounded XML and retain exact direct-child text spans."""
+    if type(data) is not bytes or not data or len(data) > MAX_NFO_BYTES:
+        raise ValueError('NFO must be a non-empty bounded byte string')
+    text = data.decode('utf-8-sig')
+    root_start, root_close, root_empty, _ratings = _scan_movie(text)
+    try:
+        root = ET.fromstring(text, parser=ET.XMLParser(target=_BoundedBuilder()))
+    except (ET.ParseError, ValueError) as exc:
+        raise ValueError('invalid NFO XML') from exc
+    children, stack, start, cursor = [], [], None, 0
+    while cursor < len(text):
+        cursor = text.find('<', cursor)
+        if cursor < 0:
+            break
+        if text.startswith('<!--', cursor):
+            cursor = _markup_end(text, cursor, '-->')
+            continue
+        if text.startswith('<?', cursor):
+            cursor = _markup_end(text, cursor, '?>')
+            continue
+        if text.startswith('<![CDATA[', cursor):
+            cursor = _markup_end(text, cursor, ']]>')
+            continue
+        end, closing, name, empty = _tag_token(text, cursor)
+        if closing:
+            if len(stack) == 2:
+                children.append(text[start:end])
+            stack.pop()
+        else:
+            if len(stack) == 1:
+                if empty:
+                    children.append(text[cursor:end])
+                else:
+                    start = cursor
+            if not empty:
+                stack.append(name)
+        cursor = end
+    tags = [child.tag for child in root if isinstance(child.tag, str)]
+    if root.tag != 'movie' or len(tags) != len(children):
+        raise ValueError('ambiguous NFO children')
+    return text, root_start, root_close, root_empty, list(zip(tags, children))
+
+
+def merge_rule_nfo(generated, existing):
+    """New rule fields win; retain non-rule scanner fields, target path first.
+
+    Only engine-authorized exact targets and indexed old NFOs are provided.
+    Child XML is copied verbatim, not serialized through ElementTree.
+    """
+    text, start, close, empty, children = _movie_children(generated)
+    covered = {tag for tag, _content in children}
+    additions = []
+    for data in existing:
+        _text, _start, _close, _empty, old_children = _movie_children(data)
+        additions.extend(content for tag, content in old_children if tag not in covered)
+        covered.update(tag for tag, _content in old_children)
+    if not additions:
+        return generated
+    extension = ''.join(additions)
+    if empty:
+        begin, end = start
+        text = text[:begin] + _open_tag_from_empty(text[begin:end]) + extension + '</movie>' + text[end:]
+    else:
+        text = text[:close] + extension + text[close:]
+    result = (_UTF8_BOM if generated.startswith(_UTF8_BOM) else b'') + text.encode('utf-8')
+    _movie_children(result)  # Reject unbound scanner namespaces or size growth.
+    return result

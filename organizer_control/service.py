@@ -292,6 +292,78 @@ class ManagementService:
             if offset >= batch['total'] or not batch['jobs']:
                 break
 
+    def _sync_archive_job(self, job):
+        """Recover a committed archive before strict version-bound readers."""
+        result = job.get('result')
+        reader = getattr(self.engine, 'read_archive', None)
+        if (job.get('status') != 'completed' or not callable(reader) or
+                not isinstance(result, dict) or not isinstance(result.get('source'), dict) or
+                not result.get('plugin_id') or not isinstance(result.get('items'), list) or
+                any(not isinstance(item, dict) or 'relative_directory' not in item for item in result['items'])):
+            return job
+        root = archive_root(job, self.config.read())
+        committed = reader(root, result)
+        if isinstance(committed, dict):
+            if committed.get('plugin_version') != result.get('plugin_version'):
+                committed = dict(committed, archive_identity_owner=result.get('archive_identity_owner',
+                    self._manifest_owner(result, job, self.packages, resolve_rules=False)))
+            from .jobs import stable_archive_result
+            if stable_archive_result(result, committed) != result:
+                return self.jobs.sync_archive_result(job['id'], committed)
+        return job
+
+    def latest_archive_rule(self, job_id):
+        job = self._sync_archive_job(self.jobs.get(job_id))
+        result = job.get('result') or {}
+        identifier = result.get('plugin_id', job.get('plugin_id'))
+        version = self._plugin(identifier).get('version')
+        if type(version) is not int or version < 1:
+            raise UnavailableError('无法确认最新保存规则版本，未执行旧版本')
+        return version
+
+    def ensure_archive_rule(self, job_id, index, version):
+        """Lazily replan this source with cached media and frozen job options."""
+        from .runtime import TelegramRuntime, _job_options, _preview_options, _PolicySkip
+        job = self._sync_archive_job(self.jobs.get(job_id))
+        _item, root, _record = archive_item(job, index, self.config.read())
+        result = job['result']
+        if type(version) is not int or version < result['plugin_version']:
+            raise ConflictError('归档已由更新规则提交，请重新刷新')
+        if result['plugin_version'] == version:
+            return job
+        identifier, message = result['plugin_id'], result['source']
+        options = _job_options(dict(job, plugin_id=identifier), self.packages)
+        snapshot = job.get('snapshot') or {}
+        controls = _preview_options(message, version, options, snapshot.get('authors', []))
+        try:
+            guard = TelegramRuntime(self, None, legacy_app=getattr(self.runtime, 'legacy_app', None))
+            policies = [snapshot]
+            channel = guard._find_channel(job['channel_id']) if job.get('channel_id') else None
+            if channel is not None:
+                guard._assert_current_channel(channel, job)
+                policies.append(guard._selected_policy(channel, job))
+            preview = self.engine.preview(identifier, message, controls)
+            for policy in policies:
+                # Options remain frozen; current authors/media/filter are safety
+                # restrictions, not a source of new artifact parameters.
+                policy_preview = preview
+                if policy.get('authors', []) != snapshot.get('authors', []):
+                    policy_preview = self.engine.preview(identifier, message,
+                        _preview_options(message, version, options, policy.get('authors', [])))
+                guard._assert_preview_allowed(policy, message, policy_preview)
+                if not guard._download_filter_accepts(policy, message):
+                    raise _PolicySkip('下载过滤器拒绝（固定或当前策略）')
+            if channel is not None:
+                guard._assert_current_channel(guard._find_channel(job['channel_id']), job)
+            payload = job.get('payload') or {}
+            media_paths = {**(payload.get('downloaded_media_paths') or {}), **(payload.get('media_paths') or {})}
+            self.engine.organize(identifier, message, media_paths, root, controls)
+            return self._sync_archive_job(job)
+        except (ConflictError, NotFoundError):
+            raise
+        except Exception as exc:
+            raise UnavailableError('最新规则重新规划或归档同步未完成；未回退旧规则，可安全重试') from exc
+
     def delete_plugin(self, identifier):
         self._plugin(identifier)
         if any(c.get('organizer') == identifier or any(rule.get('plugin_id') == identifier
@@ -576,6 +648,8 @@ class ManagementService:
         # Display ownership may be attached later. Reproduce the original
         # direct-ID hash so old unknown-rule archives retain their stable IDs.
         owner = self._manifest_owner(result, job, self.packages, resolve_rules=False)
+        if 'archive_identity_owner' in result:
+            owner = result['archive_identity_owner']
         source = self._archive_source(job, result)
         chat_id = source.get('chat_id')
         media_group_id, message_id = source.get('media_group_id'), source.get('message_id')
@@ -660,6 +734,12 @@ class ManagementService:
         for job in (self._all_jobs('completed') if jobs is None else jobs):
             if job.get('status') != 'completed':
                 continue
+            try:
+                job = self._sync_archive_job(job)
+            except (ValueError, OSError, KeyError, TypeError, AttributeError, ConflictError, NotFoundError):
+                # Existing strict readers still decide whether the old row is
+                # visible. A corrupt/missing root must not authorize a fallback.
+                pass
             result = job.get('result') or {}
             if not isinstance(result, dict) or not isinstance(result.get('items', []), list):
                 continue

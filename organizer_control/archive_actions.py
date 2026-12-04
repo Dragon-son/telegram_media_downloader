@@ -87,7 +87,7 @@ class ArchiveActions:
         entries = self.targets(owner)
         return {'plugin_id': owner, 'action': action, 'label': spec['label'], 'scope': 'plugin_all',
                 'total': len(entries), 'expected_revision': self.revision(entries),
-                'message': '该插件的全部归档作品（不受页面筛选与分页限制）；不重新下载或整理'}
+                'message': '该插件的全部归档作品（不受页面筛选与分页限制）；不重新下载媒体，规则更新时按最新版本重新规划'}
 
     def get(self, identifier, *, private=False):
         if not isinstance(identifier, str) or not re.fullmatch(r'[0-9a-f]{32}', identifier):
@@ -197,6 +197,8 @@ class ArchiveActions:
         data = self.get(identifier, private=True)
         cache = {}  # Operation-local provider cache; never accepted from the client.
         try:
+            cache['_rule_versions'] = {rule_id: self.service._plugin(rule_id)['version']
+                                       for rule_id in {entry.get('rule_id') for entry in entries} if rule_id}
             data.update(status='running', message='正在处理', retry_at=None)
             self.save(data)
             for entry in entries:
