@@ -35,6 +35,10 @@ test('local assets, seven real routes, tokens and no HTML injection sinks', () =
   assert.match(html, /只重启当前 Python 程序/);
   assert.doesNotMatch(html, /Compose 配置启用了容器自动重启|手动重启隔离实例/);
   assert.match(css, /var\(--border\)/);
+  assert.doesNotMatch(html, /archive-action-progress/);
+  assert.doesNotMatch(css, /\.archive-action-(?:progress|task)\b/);
+  assert.match(html, /id="task-toasts" class="toasts task-toasts"/);
+  assert.match(css, /\.task-toasts\s*\{[^}]*top:[^}]*bottom:\s*auto/s);
   assert.doesNotMatch(css, /\.archive-card\s*\{|\.archive-reaction-row/);
   assert.match(embyArchiveCardCss, /\.emby-archive-card/);
   assert.match(embyArchiveCardCss, /\.emby-archive-reaction-row/);

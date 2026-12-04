@@ -67,6 +67,7 @@
     archiveQuery: { q: '', search_field: 'all', sort: 'archived_at', direction: 'desc', source_types: [], source_ids: [], plugin_ids: [], rule_ids: [], plugin_filters: {} },
     archiveOptions: null, archiveOptionsSerial: 0, archiveDebounce: null,
     archiveTasks: [], archiveTaskSerial: 0, archiveCollectionBusy: false,
+    archiveTaskWatch: new Map(), archiveTaskCompleting: new Set(), archiveTaskStatusError: '', archiveTaskReadbackError: '',
   };
   const packageAssetLoads = new Map();
 
@@ -341,12 +342,13 @@
   }
   function setText(id, value) { $(id).textContent = printable(value); }
   function formError(id, message) { const node = $(id); node.textContent = message || ''; node.hidden = !message; }
-  function toast(message, danger = false) {
+  function toast(message, danger = false, { transient = false } = {}) {
     const node = el('div', `toast${danger ? ' danger' : ''}`);
     node.setAttribute('role', danger ? 'alert' : 'status');
-    node.append(icon(danger ? 'warning' : 'check'), el('span', '', message), iconButton('关闭通知', 'close', () => node.remove()));
-    $('toasts').append(node);
-    if (!danger) setTimeout(() => node.remove(), 6500);
+    node.append(icon(danger ? 'warning' : 'check'), el('span', '', message));
+    if (!transient) node.append(iconButton('关闭通知', 'close', () => node.remove()));
+    $(transient ? 'task-toasts' : 'toasts').append(node);
+    if (!danger || transient) setTimeout(() => node.remove(), 6500);
   }
   async function run(node, work, errorId) {
     if (node && node.disabled) return;
@@ -504,9 +506,9 @@
   function expireSession() {
     state.authenticated = false; state.csrf = ''; state.sessionEpoch += 1;
     state.packageRequest += 1; state.packageLoad = null; state.packages = null; state.packageErrors.clear();
-    state.archiveOptionsSerial += 1; state.archiveTaskSerial += 1;
-    state.serial.archives = (state.serial.archives || 0) + 1;
+    state.archiveOptionsSerial += 1;
     clearTimeout(state.archiveDebounce); state.archiveOptions = null; state.archiveTasks = [];
+    resetArchiveTaskTracking();
     document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
     showAuth('会话已过期，请重新登录。此标签页的未保存草稿仍保留。');
   }
@@ -519,6 +521,7 @@
     if (state.authenticated !== wasAuthenticated) {
       state.sessionEpoch += 1; state.packageRequest += 1; state.packageLoad = null;
       state.packages = null; state.packageErrors.clear();
+      resetArchiveTaskTracking();
     }
     state.setup = body.setup_required === true;
     if (typeof body.csrf_token === 'string') state.csrf = body.csrf_token;
@@ -586,7 +589,8 @@
     if (!state.authenticated || state.page !== page) return;
     const resources = { overview: ['channels', 'downloads', 'overviewJobs', 'archives', 'events'], channels: ['channels', 'plugins'], downloads: ['downloads', 'jobs'], archives: ['archives'], plugins: ['plugins'], settings: [], events: ['events'] }[page];
     const work = resources.map(key => loadResource(key));
-    if (page === 'archives') work.push(loadArchiveOptions(), loadArchiveTasks());
+    if (page === 'archives') work.push(loadArchiveOptions());
+    if (page === 'archives' || state.archiveTaskWatch.size) work.push(loadArchiveTasks());
     if (page === 'settings' && !state.settingsBusy && (!state.settings || explicit)) {
       if (!state.settingsDirty || window.confirm('重新读取会丢弃未保存的设置，是否继续？')) work.push(loadSettings());
     }
@@ -1453,6 +1457,17 @@
     $('archive-condition-chips').replaceChildren(...chips);
   }
   function archiveTaskActive(task) { return ['queued', 'running', 'waiting_rate_limit'].includes(task.status); }
+  function resetArchiveTaskTracking() {
+    state.archiveTaskSerial += 1; state.serial.archives = (state.serial.archives || 0) + 1;
+    state.archiveTasks = []; state.archiveTaskWatch.clear(); state.archiveTaskCompleting.clear(); state.archiveCollectionBusy = false;
+    state.archiveTaskStatusError = ''; state.archiveTaskReadbackError = ''; $('task-toasts').replaceChildren();
+  }
+  function watchArchiveTask(task) {
+    const expected = state.archiveTaskWatch.get(task.id);
+    const identity = { plugin_id: task.plugin_id, action: task.action, scope: task.scope, total: task.total };
+    if (expected && Object.keys(identity).some(key => expected[key] !== identity[key])) throw new Error('插件任务身份或范围已变化，结果未确认');
+    state.archiveTaskWatch.set(task.id, identity);
+  }
   function validateArchiveTask(task, identifier) {
     if (!isObject(task) || !/^[0-9a-f]{32}$/.test(task.id) || (identifier && task.id !== identifier) || !validPackageId(task.plugin_id) || typeof task.action !== 'string'
         || task.scope !== 'plugin_all' || !['queued', 'running', 'waiting_rate_limit', 'completed', 'partial', 'failed', 'cancelled', 'interrupted'].includes(task.status)
@@ -1466,25 +1481,38 @@
     for (const spec of actions) {
       const node = button(archiveOptionLabel(spec), 'refresh', node => run(node, () => startArchiveCollectionAction(spec)), 'button archive-collection-action');
       node.dataset.action = spec.id; node.title = spec.description || '';
-      node.disabled = state.archiveCollectionBusy || state.archiveTasks.some(archiveTaskActive) || !!state.archiveBusy || !!state.archiveActionBusy;
+      node.disabled = state.archiveCollectionBusy || state.archiveTaskWatch.size > 0 || state.archiveTasks.some(archiveTaskActive) || !!state.archiveBusy || !!state.archiveActionBusy;
       menu.append(node);
     }
     if (!actions.length) menu.append(el('p', 'field-help', '当前没有可用的插件功能'));
   }
-  function renderArchiveTasks(error = '') {
-    const target = $('archive-action-progress'); target.replaceChildren();
-    if (error) { const message = el('p', 'error-reason', `插件任务状态读取失败：${error}；不能据此判断操作已完成。`); message.setAttribute('role', 'alert'); target.append(message); }
-    for (const task of state.archiveTasks.slice(0, 5)) {
-      const panel = el('section', 'archive-action-task'); panel.dataset.taskId = task.id;
-      const title = state.archiveOptions?.actions.find(spec => spec.id === `${task.plugin_id}:${task.action}`)?.label || task.action;
-      panel.append(el('h3', '', `${task.plugin_id} · ${title}`), el('p', '', `${task.message || task.status} · ${task.processed}/${task.total} · 成功 ${task.succeeded} / 失败 ${task.failed} / 不可用 ${task.unavailable}`));
-      const progress = el('progress'); progress.max = Math.max(1, task.total); progress.value = task.processed; progress.setAttribute('aria-label', `${title}处理进度`); panel.append(progress);
-      if (task.retry_at) panel.append(el('p', 'field-help', `限流后重试时间：${formatTime(task.retry_at)}`));
-      if (archiveTaskActive(task)) panel.append(button(task.cancel_requested ? '正在请求取消…' : '取消此任务', null, node => run(node, () => cancelArchiveCollectionAction(task)), 'button small'));
-      if (Array.isArray(task.errors) && task.errors.length) { const details = el('details'); details.append(el('summary', '', `未更新作品（展示前 ${task.errors.length} 项）`)); for (const item of task.errors) details.append(el('p', 'field-help', `${item.archive_id} · ${item.error}`)); panel.append(details); }
-      target.append(panel);
+  async function notifyFinishedArchiveTasks(tasks) {
+    const finished = tasks.filter(task => !archiveTaskActive(task) && state.archiveTaskWatch.has(task.id) && !state.archiveTaskCompleting.has(task.id));
+    if (!finished.length || state.archiveBusy || state.archiveActionBusy) return;
+    const epoch = state.sessionEpoch;
+    finished.forEach(task => state.archiveTaskCompleting.add(task.id));
+    try {
+      const body = await loadResource('archives', { strict: true });
+      if (!body || epoch !== state.sessionEpoch) return;
+      for (const task of finished) {
+        if (!state.archiveTaskWatch.has(task.id)) continue;
+        const spec = state.archiveOptions?.actions.find(spec => spec.id === `${task.plugin_id}:${task.action}`);
+        const title = spec ? archiveOptionLabel(spec) : `${task.plugin_id} · ${task.action}`;
+        const success = task.status === 'completed' && task.processed === task.total && task.succeeded === task.total;
+        const label = { completed: success ? '已完成' : '处理结束，部分结果未确认', partial: '部分完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' }[task.status];
+        toast(`${title}：${label} · 成功 ${task.succeeded} / 失败 ${task.failed} / 不可用 ${task.unavailable}（共 ${task.total} 件）`, !success, { transient: true });
+        state.archiveTaskWatch.delete(task.id);
+      }
+      state.archiveTaskReadbackError = '';
+    } catch (error) {
+      if (epoch !== state.sessionEpoch) return;
+      const message = `插件任务已结束，但归档列表读回失败：${error.message}；结果未确认，将在后台重试。`;
+      if (state.archiveTaskReadbackError !== message) toast(message, true, { transient: true });
+      state.archiveTaskReadbackError = message;
+    } finally {
+      finished.forEach(task => state.archiveTaskCompleting.delete(task.id));
+      if (epoch === state.sessionEpoch) renderArchiveFunctions();
     }
-    renderArchiveFunctions();
   }
   async function loadArchiveTasks() {
     const serial = ++state.archiveTaskSerial, epoch = state.sessionEpoch;
@@ -1492,16 +1520,26 @@
       const body = await api('/archive-actions');
       if (!Array.isArray(body.tasks)) throw new Error('插件任务列表格式无效');
       const tasks = body.tasks.map(task => validateArchiveTask(task));
+      const ids = new Set(tasks.map(task => task.id));
+      if (ids.size !== tasks.length) throw new Error('插件任务列表包含重复身份，结果未确认');
+      const missing = [...state.archiveTaskWatch.keys()].filter(id => !ids.has(id));
+      tasks.push(...await Promise.all(missing.map(async id => validateArchiveTask((await api(`/archive-actions/${id}`)).task, id))));
       if (serial !== state.archiveTaskSerial || epoch !== state.sessionEpoch) return;
-      const finished = tasks.some(task => !archiveTaskActive(task) && state.archiveTasks.some(old => old.id === task.id && archiveTaskActive(old)));
-      state.archiveTasks = tasks; renderArchiveTasks();
-      if (finished) await loadResource('archives', { strict: true });
-    } catch (error) { if (serial === state.archiveTaskSerial && epoch === state.sessionEpoch) renderArchiveTasks(error.message); }
+      tasks.filter(task => archiveTaskActive(task) || state.archiveTaskWatch.has(task.id)).forEach(watchArchiveTask);
+      state.archiveTasks = tasks; state.archiveTaskStatusError = ''; renderArchiveFunctions();
+      await notifyFinishedArchiveTasks(tasks);
+    } catch (error) {
+      if (serial !== state.archiveTaskSerial || epoch !== state.sessionEpoch) return;
+      const message = `插件任务状态读取失败：${error.message}；无法确认任务是否完成，将在后台重试。`;
+      if (state.archiveTaskStatusError !== message) toast(message, true, { transient: true });
+      state.archiveTaskStatusError = message;
+    }
   }
   async function startArchiveCollectionAction(spec) {
     if (state.archiveCollectionBusy || state.archiveBusy || state.archiveActionBusy) return;
     state.archiveCollectionBusy = true; renderArchiveFunctions();
     let identifier = null;
+    const epoch = state.sessionEpoch;
     try {
       const preview = await api(`/archive-actions/preview?${new URLSearchParams({ plugin_id: spec.plugin_id, action: spec.local_id })}`);
       if (preview.plugin_id !== spec.plugin_id || preview.action !== spec.local_id || preview.scope !== 'plugin_all' || !Number.isInteger(preview.total) || preview.total < 0 || !/^[0-9a-f]{64}$/.test(preview.expected_revision)) throw new Error('插件操作范围预览无效');
@@ -1509,21 +1547,21 @@
       if (!window.confirm(`${archiveOptionLabel(spec)}？\n\n${description ? `${description}\n\n` : ''}范围：该插件全部 ${preview.total} 件归档作品，包含其关联规则，不受当前筛选或分页限制。\n不会重新下载媒体或重新整理作品。`)) return;
       const bytes = new Uint8Array(16); crypto.getRandomValues(bytes); identifier = [...bytes].map(value => value.toString(16).padStart(2, '0')).join('');
       await api(`/plugin-packages/${encodeURIComponent(spec.plugin_id)}/archive-actions/${encodeURIComponent(spec.local_id)}`, { method: 'POST', body: { scope: 'plugin_all', confirm: true, expected_revision: preview.expected_revision, request_id: identifier }, expectedStatus: 202 });
+      if (epoch !== state.sessionEpoch) return;
+      watchArchiveTask({ id: identifier, plugin_id: spec.plugin_id, action: spec.local_id, scope: preview.scope, total: preview.total });
       const task = validateArchiveTask((await api(`/archive-actions/${identifier}`)).task, identifier);
       if (task.plugin_id !== spec.plugin_id || task.action !== spec.local_id || task.total !== preview.total) throw new Error('插件任务范围读回不一致');
-      state.archiveTasks = [task, ...state.archiveTasks.filter(old => old.id !== task.id)]; renderArchiveTasks();
-      toast('插件任务已持久接受，执行结果以进度和归档读回为准。');
-      if (!archiveTaskActive(task)) await loadResource('archives', { strict: true });
+      if (epoch !== state.sessionEpoch) return;
+      state.archiveTaskSerial += 1;
+      watchArchiveTask(task);
+      state.archiveTasks = [task, ...state.archiveTasks.filter(old => old.id !== task.id)]; renderArchiveFunctions();
+      $('archive-functions').open = false;
+      await notifyFinishedArchiveTasks([task]);
     } catch (error) {
+      if (epoch !== state.sessionEpoch) return;
       await loadArchiveTasks();
-      throw new Error(`${error.message}${identifier ? `；任务 ID ${identifier}，提交结果未确认，请核对任务状态，不要重复提交。` : ''}`);
-    } finally { state.archiveCollectionBusy = false; renderArchiveFunctions(); }
-  }
-  async function cancelArchiveCollectionAction(task) {
-    await api(`/archive-actions/${task.id}/cancel`, { method: 'POST' });
-    const latest = validateArchiveTask((await api(`/archive-actions/${task.id}`)).task, task.id);
-    if (archiveTaskActive(latest) && latest.cancel_requested !== true) throw new Error('取消请求未能读回确认');
-    await loadArchiveTasks();
+      if (epoch === state.sessionEpoch) toast(`${error.message}${identifier ? `；任务 ID ${identifier}，提交结果未确认，请勿重复提交，后台将继续核对任务状态。` : ''}`, true, { transient: true });
+    } finally { if (epoch === state.sessionEpoch) { state.archiveCollectionBusy = false; renderArchiveFunctions(); } }
   }
   function renderArchives() {
     const blocked = !!state.archiveBusy || !!state.archiveActionBusy;
@@ -2219,6 +2257,7 @@
       if (result.authenticated !== false) throw new Error('无法确认会话已退出，请刷新页面。');
       state.authenticated = false; state.csrf = result.csrf_token || ''; state.setup = result.setup_required === true;
       state.sessionEpoch += 1; state.packageRequest += 1; state.packageLoad = null;
+      resetArchiveTaskTracking();
       state.packages = null; state.packageErrors.clear(); state.packageSettings = null; state.packageEditor = null;
       state.channelPluginOptions = {}; state.channelSourceRecord = {}; state.channelOptionsOwner = '';
       // Explicit logout discards drafts and private cached data. Expiry does not.

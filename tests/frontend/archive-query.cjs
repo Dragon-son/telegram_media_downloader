@@ -23,6 +23,34 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
   function change(f, id, value) { f.byId(id).value = value; f.byId(id).dispatchEvent(new f.win.Event('change', { bubbles: true })); }
   async function ready(f) { await waitFor(() => f.byId('archives-list').children.length && f.byId('archive-sort').options.length === 4); }
   const gets = f => f.calls.filter(call => call.endpoint === '/archives' && call.method === 'GET');
+  const notices = f => f.byId('task-toasts');
+  function taskTimers(f) {
+    const timers = [], original = f.win.setTimeout.bind(f.win);
+    f.win.setTimeout = (fn, ms, ...args) => {
+      if (ms === 6500) { timers.push(() => fn(...args)); return 900000 + timers.length; }
+      return original(fn, ms, ...args);
+    };
+    return timers;
+  }
+  function backgroundTask(f, initial = {}) {
+    let task = null;
+    f.server.overrides.set('GET /archive-actions/preview', async () => response({ plugin_id: 'notes', action: 'mark', scope: 'plugin_all', total: 2, expected_revision: 'c'.repeat(64) }));
+    f.server.overrides.set('POST /plugin-packages/notes/archive-actions/mark', async call => {
+      task = { id: call.body.request_id, plugin_id: 'notes', action: 'mark', scope: 'plugin_all', status: 'running', total: 2, processed: 0, succeeded: 0, failed: 0, unavailable: 0, errors: [], ...initial };
+      f.server.overrides.set(`GET /archive-actions/${task.id}`, async () => response({ task }));
+      return response({ task }, 202);
+    });
+    f.server.overrides.set('GET /archive-actions', async () => response({ tasks: task ? [task] : [] }));
+    return {
+      get task() { return task; },
+      update(patch) { task = { ...task, ...patch }; },
+      async start() {
+        f.byId('archive-function-menu').querySelector('[data-action="notes:mark"]').click();
+        await waitFor(() => task && f.calls.some(call => call.endpoint === `/archive-actions/${task.id}`));
+        await tick();
+      },
+    };
+  }
 
   domTest('archive search sends whole-library query after pagination and resets offset', async () => {
     const f = setup();
@@ -103,6 +131,7 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
 
   domTest('collection action previews entire plugin, confirms count, reads exact task, then refreshes active query', async () => {
     const f = setup(); let task, request;
+    const timers = taskTimers(f);
     try {
       await ready(f); f.input('archive-search', '兼容');
       await waitFor(() => gets(f).at(-1).query.q === '兼容');
@@ -120,7 +149,12 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       });
       f.server.overrides.set('GET /archive-actions', async () => response({ tasks: task ? [task] : [] }));
       f.byId('archive-function-menu').querySelector('[data-action="emby:refresh_reactions"]').click();
-      await waitFor(() => !!request && f.byId('archive-action-progress').textContent.includes('0/37'));
+      await waitFor(() => !!request && f.calls.some(call => task && call.endpoint === `/archive-actions/${task.id}`));
+      await tick();
+      assert.equal(f.byId('archive-action-progress'), null);
+      assert.equal(notices(f).children.length, 0);
+      assert.equal(f.byId('toasts').children.length, 0, 'background acceptance is silent');
+      assert.equal(f.byId('archive-function-menu').querySelector('button').disabled, true);
       assert.match(f.confirmMessages.at(-1), /全部 37 件.*关联规则/); assert.match(f.confirmMessages.at(-1), /不受当前筛选或分页限制/);
       assert.match(f.confirmMessages.at(-1), /本地 NFO/);
       assert.match(f.confirmMessages.at(-1), /Telegram 各表情反应 count 之和 ÷ 10/);
@@ -136,8 +170,15 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
       const before = gets(f).length;
       task = { ...task, status: 'partial', processed: 37, succeeded: 35, unavailable: 2, message: '部分作品未更新', errors: [{ archive_id: 'synthetic-id', error: 'NotFoundError' }] };
       await f.poll();
-      assert.match(f.byId('archive-action-progress').textContent, /35.*失败 0.*不可用 2/);
+      assert.match(notices(f).textContent, /部分完成.*成功 35.*失败 0.*不可用 2/);
+      assert.equal(notices(f).querySelectorAll('[role="alert"]').length, 1);
+      assert.equal(notices(f).querySelector('button'), null, 'notification does not require confirmation or dismissal');
+      assert.equal(f.confirmMessages.length, 1, 'completion never opens another confirmation');
       assert.ok(gets(f).length > before); assert.equal(gets(f).at(-1).query.q, '兼容');
+      await f.poll();
+      assert.equal(notices(f).children.length, 1, 'the same task is announced only once');
+      assert.equal(timers.length, 1); timers[0]();
+      assert.equal(notices(f).children.length, 0, 'partial-result notice also expires automatically');
       assert.deepEqual(f.errors, []);
     } finally { f.dom.window.close(); }
   });
@@ -158,9 +199,170 @@ module.exports = ({ domTest, assert, fixture, tick, waitFor }) => {
         return response({ task: {} }, 202);
       });
       f.byId('archive-function-menu').querySelector('[data-action="notes:mark"]').click();
-      await waitFor(() => written && f.byId('toasts').textContent.includes('提交结果未确认'));
-      assert.doesNotMatch(f.byId('toasts').textContent, /任务已持久接受/);
+      await waitFor(() => written && notices(f).textContent.includes('提交结果未确认'));
+      assert.doesNotMatch(notices(f).textContent, /任务已持久接受|已完成/);
     } finally { f.dom.window.close(); }
+  });
+
+  domTest('background plugin tasks complete off the archive page and expire without a modal', async () => {
+    const f = setup(); const timers = taskTimers(f);
+    try {
+      await ready(f); const job = backgroundTask(f); await job.start();
+      await f.route('events');
+      assert.equal(notices(f).children.length, 0);
+      job.update({ status: 'completed', processed: 2, succeeded: 2 });
+      await f.poll();
+      assert.match(notices(f).textContent, /生成插件凭据.*已完成.*成功 2/);
+      assert.equal(f.byId('page-events').hidden, false);
+      assert.equal(f.confirmMessages.length, 1);
+      assert.equal(notices(f).querySelector('button'), null);
+      await f.poll(); assert.equal(notices(f).children.length, 1);
+      assert.equal(timers.length, 1); timers[0](); assert.equal(notices(f).children.length, 0);
+      assert.deepEqual(f.errors, []);
+    } finally { f.dom.window.close(); }
+  });
+
+  domTest('an immediately finished plugin task waits for archive readback before notifying', async () => {
+    const f = setup(); let release;
+    try {
+      await ready(f); const job = backgroundTask(f, { status: 'completed', processed: 2, succeeded: 2 });
+      f.server.overrides.set('GET /archives', async () => {
+        await new Promise(resolve => { release = resolve; });
+        return response({ archives: f.server.archives, total: f.server.archives.length });
+      });
+      await job.start(); await waitFor(() => !!release);
+      assert.equal(notices(f).children.length, 0);
+      release(); await waitFor(() => notices(f).textContent.includes('已完成'));
+      f.server.overrides.delete('GET /archives');
+      assert.equal(notices(f).children.length, 1);
+      await f.poll(); assert.equal(notices(f).children.length, 1);
+      assert.deepEqual(f.errors, []);
+    } finally { release?.(); f.dom.window.close(); }
+  });
+
+  domTest('plugin terminal readback failure stays uncertain and retries without duplicate completion notices', async () => {
+    const f = setup();
+    try {
+      await ready(f); const job = backgroundTask(f); await job.start();
+      job.update({ status: 'completed', processed: 2, succeeded: 2 });
+      f.server.overrides.set('GET /archives', async () => response({ error: 'synthetic readback unavailable' }, 503));
+      await f.poll();
+      assert.match(notices(f).textContent, /读回.*未确认/);
+      assert.equal(notices(f).querySelector('[role="status"]'), null);
+      await f.poll(); assert.equal(notices(f).children.length, 1, 'a repeated readback error is not spammed');
+      f.server.overrides.delete('GET /archives');
+      await f.poll();
+      assert.equal(notices(f).querySelectorAll('[role="status"]').length, 1);
+      assert.match(notices(f).textContent, /生成插件凭据.*已完成/);
+      await f.poll(); assert.equal(notices(f).querySelectorAll('[role="status"]').length, 1);
+      assert.deepEqual(f.errors, []);
+    } finally { f.dom.window.close(); }
+  });
+
+  domTest('task status polling failures do not become completion or block unrelated navigation', async () => {
+    const f = setup(); const timers = taskTimers(f);
+    try {
+      await ready(f); const job = backgroundTask(f); await job.start();
+      f.server.overrides.set('GET /archive-actions', async () => response({ error: 'synthetic task transport unavailable' }, 503));
+      await f.poll(); await f.poll();
+      assert.equal(notices(f).children.length, 1);
+      assert.match(notices(f).textContent, /任务状态.*无法确认/);
+      assert.equal(notices(f).querySelector('[role="status"]'), null);
+      await f.route('events');
+      job.update({ status: 'completed', processed: 2, succeeded: 2 });
+      f.server.overrides.set('GET /archive-actions', async () => response({ tasks: [job.task] }));
+      await f.poll(); assert.match(notices(f).textContent, /生成插件凭据.*已完成/);
+      assert.equal(timers.length, 2); timers.forEach(expire => expire());
+      assert.equal(notices(f).children.length, 0); assert.deepEqual(f.errors, []);
+    } finally { f.dom.window.close(); }
+  });
+
+  domTest('an accepted task recovers exact readback failure and missing recent-list entries in the background', async () => {
+    const f = setup();
+    try {
+      await ready(f); const job = backgroundTask(f);
+      const post = f.server.overrides.get('POST /plugin-packages/notes/archive-actions/mark');
+      let failOnce = true;
+      f.server.overrides.set('POST /plugin-packages/notes/archive-actions/mark', async call => {
+        const accepted = await post(call);
+        f.server.overrides.set(`GET /archive-actions/${job.task.id}`, async () => {
+          if (failOnce) { failOnce = false; return response({ error: 'synthetic exact readback failure' }, 503); }
+          return response({ task: job.task });
+        });
+        return accepted;
+      });
+      f.server.overrides.set('GET /archive-actions', async () => response({ tasks: [] }));
+      await job.start();
+      await f.route('events');
+      job.update({ status: 'completed', processed: 2, succeeded: 2 });
+      await f.poll();
+      assert.equal(notices(f).querySelectorAll('[role="status"]').length, 1);
+      assert.match(notices(f).textContent, /生成插件凭据.*已完成/);
+      assert.equal(f.calls.filter(call => call.method === 'POST' && call.endpoint.includes('/archive-actions/')).length, 1, 'reconciliation never resubmits the mutation');
+      assert.deepEqual(f.errors, []);
+    } finally { f.dom.window.close(); }
+  });
+
+  domTest('logout clears transient plugin results instead of leaking them into the login screen', async () => {
+    const f = setup();
+    try {
+      await ready(f); const job = backgroundTask(f); await job.start();
+      job.update({ status: 'completed', processed: 2, succeeded: 2 });
+      await f.poll(); assert.equal(notices(f).children.length, 1);
+      f.byId('logout').click(); await waitFor(() => !f.byId('auth').hidden);
+      assert.equal(notices(f).children.length, 0); assert.deepEqual(f.errors, []);
+    } finally { f.dom.window.close(); }
+  });
+
+  domTest('task completion remains single-shot across concurrent archive refreshes', async () => {
+    const f = setup(); let release;
+    try {
+      await ready(f); const job = backgroundTask(f); await job.start();
+      await f.route('events');
+      job.update({ status: 'completed', processed: 2, succeeded: 2 });
+      f.server.overrides.set('GET /archives', async () => {
+        await new Promise(resolve => { release = resolve; });
+        return response({ archives: f.server.archives, total: f.server.archives.length });
+      });
+      const poll = f.poll(); await waitFor(() => !!release);
+      f.win.document.dispatchEvent(new f.win.Event('visibilitychange'));
+      await tick(); assert.equal(notices(f).children.length, 0);
+      release(); await poll; f.server.overrides.delete('GET /archives');
+      await waitFor(() => notices(f).children.length === 1);
+      await f.poll(); assert.equal(notices(f).children.length, 1);
+      assert.deepEqual(f.errors, []);
+    } finally { release?.(); f.dom.window.close(); }
+  });
+
+  domTest('old completed tasks stay silent while an already running task is watched to completion', async () => {
+    const f = setup();
+    try {
+      let active = { id: 'a'.repeat(32), plugin_id: 'notes', action: 'mark', scope: 'plugin_all', status: 'running', total: 2, processed: 0, succeeded: 0, failed: 0, unavailable: 0 };
+      const old = { ...active, id: 'b'.repeat(32), status: 'completed', processed: 2, succeeded: 2 };
+      f.server.overrides.set('GET /archive-actions', async () => response({ tasks: [active, old] }));
+      await ready(f); await tick(); assert.equal(notices(f).children.length, 0);
+      active = { ...active, status: 'completed', processed: 2, succeeded: 2 };
+      await f.poll(); assert.equal(notices(f).children.length, 1);
+      await f.poll(); assert.equal(notices(f).children.length, 1);
+      assert.equal(f.confirmMessages.length, 0); assert.deepEqual(f.errors, []);
+    } finally { f.dom.window.close(); }
+  });
+
+  domTest('failed cancelled and interrupted plugin tasks give transient truthful result notices', async () => {
+    for (const [status, label] of [['failed', '失败'], ['cancelled', '已取消'], ['interrupted', '已中断']]) {
+      const f = setup(); const timers = taskTimers(f);
+      try {
+        await ready(f); const job = backgroundTask(f); await job.start();
+        job.update({ status, processed: 1, succeeded: 0, failed: 1 });
+        await f.poll();
+        assert.match(notices(f).textContent, new RegExp(`生成插件凭据.*${label}.*成功 0.*失败 1`));
+        assert.equal(notices(f).querySelectorAll('[role="alert"]').length, 1);
+        assert.equal(notices(f).querySelector('[role="status"]'), null);
+        assert.equal(notices(f).querySelector('button'), null);
+        assert.equal(timers.length, 1); timers[0](); assert.equal(notices(f).children.length, 0);
+        await f.poll(); assert.equal(notices(f).children.length, 0); assert.deepEqual(f.errors, []);
+      } finally { f.dom.window.close(); }
+    }
   });
 
   domTest('unavailable plugin options preserve core search, surface errors, and stay inside archive page', async () => {

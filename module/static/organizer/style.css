@@ -71,9 +71,7 @@ button > [data-icon] { pointer-events: none; }
 .archive-query-footer { display: flex; flex-wrap: wrap; align-items: start; gap: 12px; margin: 12px 0; }
 .archive-condition-chips { display: flex; flex: 1 1 160px; flex-wrap: wrap; gap: 8px; }
 .archive-condition-chip { max-width: 100%; white-space: normal; text-align: left; overflow-wrap: anywhere; min-height: 44px !important; }
-.archive-action-progress { display: grid; gap: 10px; margin-bottom: 18px; }
-.archive-action-task { min-width: 0; padding: 14px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); }
-.archive-action-task progress { width: 100%; height: 12px; accent-color: var(--accent); }
+
 @media (max-width: 720px) {
   .archive-query-panel { padding: 12px; }
   .archive-query-toolbar > label { flex: 1 1 140px; }
@@ -327,6 +325,7 @@ dialog::backdrop { background: var(--overlay); }
 .dialog-footer { display: flex; justify-content: flex-end; gap: 10px; padding: 17px 25px; border-top: 1px solid var(--border); background: var(--surface); }
 .detail-data { margin-top: 20px; border: 1px solid var(--border); padding: 15px; border-radius: var(--radius-sm); background: var(--field); }
 .toasts { position: fixed; bottom: 23px; right: 25px; display: flex; flex-direction: column; gap: 10px; z-index: 90; max-width: min(440px, calc(100vw - 32px)); pointer-events: none; }
+.task-toasts { top: max(23px, env(safe-area-inset-top)); bottom: auto; }
 .toast { display: flex; align-items: flex-start; gap: 12px; padding: 14px 15px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-raised); box-shadow: var(--shadow); color: var(--text); font-size: 12px; pointer-events: auto; }
 .toast > .icon { color: var(--success); margin-top: 3px; }
 .toast.danger > .icon { color: var(--danger); }
@@ -440,6 +439,7 @@ dialog::backdrop { background: var(--overlay); }
   .auth-screen { padding: 18px; }
   .auth-card { padding: 27px 23px; }
   .toasts { bottom: max(16px, env(safe-area-inset-bottom)); right: 16px; }
+  .task-toasts { top: max(16px, env(safe-area-inset-top)); bottom: auto; }
   .pagination { padding-inline: 10px; gap: 7px; }
   .pagination > span { flex-basis: 100%; }
 }
